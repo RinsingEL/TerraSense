@@ -1,0 +1,239 @@
+package com.rin.terrasense.client.scanner;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.rin.terrasense.ai.KimiClient;
+import com.rin.terrasense.data.StructureMetadata;
+import com.rin.terrasense.server.StructurePlacer;
+import com.rin.terrasense.utils.CameraDirector;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.phys.Vec3;
+
+import java.io.File;
+import java.io.FileWriter;
+import java.nio.file.Files;
+
+public class AutoScanController {
+    public static final AutoScanController INSTANCE = new AutoScanController();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    // 增加 WAIT_IO 状态，用于等待文件写入
+    private enum State { IDLE, WAITING_SERVER_RENDER, SETUP_VIEW_1, WAIT_RENDER_1, SETUP_VIEW_2, WAIT_RENDER_2, EXPORT, FINISH }
+
+    private State state = State.IDLE;
+    private int timer = 0;
+    private StructureMetadata currentMeta;
+
+    // 用于“钉”住玩家的位置
+    private Vec3 targetPos = null;
+    private float targetYaw = 0;
+    private float targetPitch = 0;
+
+    public void tick(Minecraft client) {
+        if (state == State.IDLE) return;
+        if (client.player == null) return;
+
+        timer++;
+
+        // --- 防坠落核心逻辑 ---
+        // 如果当前设定了目标位置，每一帧都强制传送回去，抵消重力
+        if (targetPos != null && state != State.FINISH) {
+            client.player.setPos(targetPos.x, targetPos.y, targetPos.z);
+            client.player.setYRot(targetYaw);
+            client.player.setXRot(targetPitch);
+            client.player.setDeltaMovement(Vec3.ZERO); // 清除速度
+        }
+        // ---------------------
+
+        switch (state) {
+            case WAITING_SERVER_RENDER:
+                // 等待服务端放置
+                if (timer > 40) {
+                    // 为了防止UI干扰截图，隐藏GUI
+                    client.setScreen(null);
+                    // 尝试切换旁观模式 (如果有权限) - 可选
+                    client.player.connection.sendCommand("gamemode spectator");
+
+                    transition(State.SETUP_VIEW_1);
+                }
+                break;
+
+            case SETUP_VIEW_1:
+                setupCamera(client, 45.0f, 35.0f);
+                transition(State.WAIT_RENDER_1);
+                break;
+
+            case WAIT_RENDER_1:
+                if (timer > 40) { // 等 2秒
+                    takeScreenshot(client, "_angle_1");
+                    transition(State.SETUP_VIEW_2);
+                }
+                break;
+
+            case SETUP_VIEW_2:
+                setupCamera(client, 225.0f, 35.0f);
+                transition(State.WAIT_RENDER_2);
+                break;
+
+            case WAIT_RENDER_2:
+                // 等待第二张图渲染
+                if (timer > 40) {
+                    takeScreenshot(client, "_angle_2");
+                    transition(State.EXPORT);
+                }
+                break;
+
+            case EXPORT:
+                String safeId = sanitize(currentMeta.structureId);
+                // 基础目录
+                File scanDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + safeId);
+
+                // 1. 导出 JSON (JSON 是我们自己写的，不会强制加 screenshots 文件夹)
+                File jsonFile = new File(scanDir, "data.json");
+                if (!jsonFile.exists()) {
+                    exportJson(client, jsonFile);
+                }
+
+                // 2. 检查图片 (Minecraft 强制加了 screenshots 文件夹，所以我们去那里找)
+                File screenshotsSubDir = new File(scanDir, "screenshots");
+                File imgFile = new File(screenshotsSubDir, safeId + "_angle_1.png");
+
+                if (imgFile.exists()) {
+                    // 找到了！触发 AI
+                    performAIAnalysis(client, jsonFile, imgFile);
+                    transition(State.FINISH);
+                } else {
+                    // 超时处理
+                    if (timer > 100) {
+                        client.player.displayClientMessage(Component.literal("§c[TerraSense] Error: Screenshot not found!"), false);
+                        System.err.println("Expected but missing: " + imgFile.getAbsolutePath());
+                        // 强制结束，避免卡死
+                        transition(State.FINISH);
+                    }
+                }
+                break;
+
+            case FINISH:
+                client.player.displayClientMessage(Component.literal("§7Process done: " + currentMeta.structureId), true);
+
+                // 恢复模式 (可选)
+                client.player.connection.sendCommand("gamemode creative");
+
+                // 停止锁定位置
+                targetPos = null;
+                state = State.IDLE;
+
+                // 下一个
+                ScanQueueManager.INSTANCE.onCurrentScanFinished();
+                break;
+        }
+    }
+
+    public void startClientScan(StructureMetadata meta) {
+        this.currentMeta = meta;
+        this.timer = 0;
+        this.state = State.WAITING_SERVER_RENDER;
+    }
+
+    private void transition(State next) {
+        this.state = next;
+        this.timer = 0;
+    }
+
+    private void setupCamera(Minecraft client, float yawDeg, float pitchDeg) {
+        CameraDirector.CameraResult res = CameraDirector.calculateShot(
+                StructurePlacer.ORIGIN,
+                currentMeta.width, currentMeta.height, currentMeta.depth,
+                yawDeg, pitchDeg
+        );
+
+        // 记录目标位置，交给 tick() 去每帧锁定
+        this.targetPos = res.position();
+
+        Vec3 dir = res.lookAtTarget().subtract(res.position()).normalize();
+        double d = Math.sqrt(dir.x * dir.x + dir.z * dir.z);
+        this.targetYaw = (float)(Math.toDegrees(Math.atan2(-dir.x, dir.z)));
+        this.targetPitch = (float)(Math.toDegrees(Math.atan2(-dir.y, d)));
+
+        // 立即执行一次
+        client.player.setPos(targetPos.x, targetPos.y, targetPos.z);
+        client.player.setYRot(targetYaw);
+        client.player.setXRot(targetPitch);
+        client.levelRenderer.allChanged();
+    }
+
+    private void takeScreenshot(Minecraft client, String suffix) {
+        // 使用 getAbsoluteFile() 去掉路径里的 "."
+        File scanDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + sanitize(currentMeta.structureId));
+
+        // 确保目录存在
+        if (!scanDir.exists()) scanDir.mkdirs();
+
+        String fileName = sanitize(currentMeta.structureId) + suffix + ".png";
+
+        try {
+            // 注意：Minecraft 会自动在 scanDir 下面创建一个 "screenshots" 文件夹！
+            Screenshot.grab(
+                    scanDir,
+                    fileName,
+                    client.getMainRenderTarget(),
+                    (msg) -> {
+                        // 打印一下实际保存路径，方便调试
+                        System.out.println("[TerraSense] Real path: " + msg.getString());
+                    }
+            );
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+    private void exportJson(Minecraft client, File file) {
+        if (file.getParentFile() != null && !file.getParentFile().exists()) {
+            file.getParentFile().mkdirs();
+        }
+
+        try (FileWriter writer = new FileWriter(file)) {
+            GSON.toJson(currentMeta, writer);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    private String sanitize(String id) {
+        return id.replace(":", "_").replace("/", "_");
+    }
+
+    public boolean isScanning() {
+        return state != State.IDLE;
+    }
+
+    private void performAIAnalysis(Minecraft client, File jsonFile, File screenshotFile) {
+        // ... 代码保持不变 ...
+        // 调用 KimiClient.analyze ...
+        try {
+            String jsonContent = Files.readString(jsonFile.toPath());
+            client.player.displayClientMessage(Component.literal("§b[TerraSense] Uploading to AI..."), true);
+
+            KimiClient.analyze(screenshotFile, jsonContent)
+                    .thenAccept(aiResultJson -> {
+                        if (aiResultJson != null) {
+                            saveAIResult(jsonFile.getParentFile(), aiResultJson);
+                            client.execute(() -> client.player.displayClientMessage(Component.literal("§a[TerraSense] AI Analysis Complete!"), false));
+                        } else {
+                            client.execute(() -> client.player.displayClientMessage(Component.literal("§c[TerraSense] AI Analysis Failed."), false));
+                        }
+                    });
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    private void saveAIResult(File dir, String json) {
+        try {
+            Files.writeString(new File(dir, "ai_analysis.json").toPath(), json);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+}
