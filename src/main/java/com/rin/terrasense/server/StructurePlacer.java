@@ -77,21 +77,23 @@ public class StructurePlacer {
                 if (be instanceof JigsawBlockEntity) {
                     String name = "unknown";
                     String target = "unknown";
+                    String pool = "";
                     String facing = state.getValue(net.minecraft.world.level.block.JigsawBlock.ORIENTATION).toString();
 
                     try {
                         CompoundTag tag = be.saveWithoutMetadata();
                         if (tag.contains("name")) name = tag.getString("name");
                         if (tag.contains("target")) target = tag.getString("target");
+                        if (tag.contains("pool")) pool = tag.getString("pool");
                     } catch (Exception ignored) {}
 
                     // 计算相对坐标
                     BlockPos relativePos = p.subtract(ORIGIN);
 
                     // 【新增】添加到列表
-                    jigsawList.add(new StructureMetadata.JigsawInfo(name, target, facing, relativePos));
+                    jigsawList.add(new StructureMetadata.JigsawInfo(name, target, pool, facing, relativePos));
 
-                    LOGGER.info("Jigsaw found: {} -> {}", name, target);
+                    LOGGER.info("Jigsaw found: {} -> {} (pool={})", name, target, pool);
                 }
             }
         });
@@ -113,17 +115,19 @@ public class StructurePlacer {
                     // 读取 NBT 数据
                     String name = "unknown";
                     String target = "unknown";
+                    String pool = "";
                     String facing = state.getValue(net.minecraft.world.level.block.JigsawBlock.ORIENTATION).toString();
 
                     try {
                         CompoundTag tag = be.saveWithoutMetadata();
                         if (tag.contains("name")) name = tag.getString("name");
                         if (tag.contains("target")) target = tag.getString("target");
+                        if (tag.contains("pool")) pool = tag.getString("pool");
                     } catch (Exception ignored) {}
 
                     // --- 核心修改：直接打印到控制台，不再生成实体 ---
-                    LOGGER.info("[TerraSense] Found Jigsaw Socket at {}: Name='{}', Target='{}', Facing='{}'",
-                            p.toShortString(), name, target, facing);
+                    LOGGER.info("[TerraSense] Found Jigsaw Socket at {}: Name='{}', Target='{}', Pool='{}', Facing='{}'",
+                            p.toShortString(), name, target, pool, facing);
                 }
             }
         });

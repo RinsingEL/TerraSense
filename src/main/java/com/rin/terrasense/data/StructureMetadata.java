@@ -73,12 +73,14 @@ public class StructureMetadata {
     public static class JigsawInfo {
         public final String name;
         public final String targetPool;
+        public final String pool;
         public final String facing;
         public final BlockPos pos; // 相对坐标
 
-        public JigsawInfo(String name, String targetPool, String facing, BlockPos pos) {
+        public JigsawInfo(String name, String targetPool, String pool, String facing, BlockPos pos) {
             this.name = name;
             this.targetPool = targetPool;
+            this.pool = pool;
             this.facing = facing;
             this.pos = pos;
         }
@@ -86,12 +88,13 @@ public class StructureMetadata {
         public void write(FriendlyByteBuf buf) {
             buf.writeUtf(name);
             buf.writeUtf(targetPool);
+            buf.writeUtf(pool);
             buf.writeUtf(facing);
             buf.writeBlockPos(pos);
         }
 
         public static JigsawInfo read(FriendlyByteBuf buf) {
-            return new JigsawInfo(buf.readUtf(), buf.readUtf(), buf.readUtf(), buf.readBlockPos());
+            return new JigsawInfo(buf.readUtf(), buf.readUtf(), buf.readUtf(), buf.readUtf(), buf.readBlockPos());
         }
     }
 }
