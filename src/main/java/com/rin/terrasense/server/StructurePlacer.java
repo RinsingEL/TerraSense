@@ -31,6 +31,10 @@ public class StructurePlacer {
 
     // 固定的拍摄生成点
     public static final BlockPos ORIGIN = new BlockPos(0, 300, 0);
+    private static final int AUTOTEST_CLEAR_HORIZONTAL_RADIUS = 96;
+    private static final int AUTOTEST_CLEAR_DOWN = 8;
+    private static final int AUTOTEST_CLEAR_UP = 80;
+    private static final int AUTOTEST_FLOOR_RADIUS = 72;
 
     public static void placeAndAnalyze(ServerPlayer player, String structIdStr) {
         placeAndAnalyze(player, structIdStr, "manual");
@@ -56,15 +60,11 @@ public class StructurePlacer {
         StructureTemplate template = templateOpt.get();
         Vec3i size = template.getSize();
 
-        // 2. 清理场地 (简单填充空气)
-        BlockPos endPos = ORIGIN.offset(size.getX() + 5, size.getY() + 5, size.getZ() + 5);
-        for (BlockPos p : BlockPos.betweenClosed(ORIGIN.offset(-5, -1, -5), endPos)) {
-            level.setBlock(p, Blocks.AIR.defaultBlockState(), 2);
-        }
-
-        // 3. 放置底部白色混凝土 (方便抠图)
-        for (BlockPos p : BlockPos.betweenClosed(ORIGIN.offset(-10, -1, -10), ORIGIN.offset(size.getX()+10, -1, size.getZ()+10))) {
-            level.setBlock(p, Blocks.WHITE_CONCRETE.defaultBlockState(), 3);
+        // 2. 清理场地并放置底部白色混凝土 (方便抠图)
+        if (isAutotestSample(sampleType)) {
+            clearAutotestStage(level);
+        } else {
+            clearLocalStage(level, size);
         }
 
         // 4. 放置结构
@@ -129,5 +129,34 @@ public class StructurePlacer {
         // 6. 发回元数据给客户端，触发截图流程
         StructureMetadata meta = StructureMetadata.success(structIdStr, sampleType, size.getX(), size.getY(), size.getZ(), palette, jigsawList);
         PacketHandler.INSTANCE.send(PacketDistributor.PLAYER.with(() -> player), new PacketSyncMeta(meta));
+    }
+
+    private static boolean isAutotestSample(String sampleType) {
+        return sampleType != null && !sampleType.isBlank() && !"manual".equals(sampleType);
+    }
+
+    private static void clearLocalStage(ServerLevel level, Vec3i size) {
+        BlockPos endPos = ORIGIN.offset(size.getX() + 5, size.getY() + 5, size.getZ() + 5);
+        fill(level, ORIGIN.offset(-5, -1, -5), endPos, Blocks.AIR.defaultBlockState(), 2);
+        fill(level, ORIGIN.offset(-10, -1, -10), ORIGIN.offset(size.getX() + 10, -1, size.getZ() + 10),
+                Blocks.WHITE_CONCRETE.defaultBlockState(), 3);
+    }
+
+    private static void clearAutotestStage(ServerLevel level) {
+        BlockPos min = ORIGIN.offset(-AUTOTEST_CLEAR_HORIZONTAL_RADIUS, -AUTOTEST_CLEAR_DOWN, -AUTOTEST_CLEAR_HORIZONTAL_RADIUS);
+        BlockPos max = ORIGIN.offset(AUTOTEST_CLEAR_HORIZONTAL_RADIUS, AUTOTEST_CLEAR_UP, AUTOTEST_CLEAR_HORIZONTAL_RADIUS);
+        fill(level, min, max, Blocks.AIR.defaultBlockState(), 2);
+        fill(level, ORIGIN.offset(-AUTOTEST_FLOOR_RADIUS, -1, -AUTOTEST_FLOOR_RADIUS),
+                ORIGIN.offset(AUTOTEST_FLOOR_RADIUS, -1, AUTOTEST_FLOOR_RADIUS),
+                Blocks.WHITE_CONCRETE.defaultBlockState(), 3);
+        LOGGER.info("[TerraSense] Autotest stage cleared: {} -> {}", min.toShortString(), max.toShortString());
+    }
+
+    private static void fill(ServerLevel level, BlockPos min, BlockPos max, BlockState state, int flags) {
+        for (BlockPos p : BlockPos.betweenClosed(min, max)) {
+            if (!level.getBlockState(p).equals(state)) {
+                level.setBlock(p, state, flags);
+            }
+        }
     }
 }
