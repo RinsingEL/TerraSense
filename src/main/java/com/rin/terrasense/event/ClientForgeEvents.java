@@ -1,6 +1,7 @@
 package com.rin.terrasense.event;
 
 import com.rin.terrasense.TerraSense;
+import com.rin.terrasense.client.autotest.AutotestScanManager;
 import com.rin.terrasense.client.scanner.AutoScanController;
 import com.rin.terrasense.client.screen.StructureExportScreen;
 import com.rin.terrasense.utils.StructureDiscovery;
@@ -24,6 +25,7 @@ public class ClientForgeEvents {
     public static void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase == TickEvent.Phase.END) {
             AutoScanController.INSTANCE.tick(Minecraft.getInstance());
+            AutotestScanManager.INSTANCE.tick(Minecraft.getInstance());
         }
     }
 
@@ -58,6 +60,18 @@ public class ClientForgeEvents {
                         e.printStackTrace();
                         return 0;
                     }
+                })
+        );
+
+        event.getDispatcher().register(Commands.literal("ts_autotest_scan")
+                .executes(context -> {
+                    boolean started = AutotestScanManager.INSTANCE.startDefaultSamples("command");
+                    if (!started) {
+                        context.getSource().sendFailure(Component.literal("§cError: This command only works in Singleplayer after world load."));
+                        return 0;
+                    }
+                    context.getSource().sendSystemMessage(Component.literal("§aTerraSense autotest v1 queue started."));
+                    return 1;
                 })
         );
     }

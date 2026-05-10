@@ -1,5 +1,7 @@
 package com.rin.terrasense.client.scanner;
 
+import com.rin.terrasense.client.autotest.AutotestSample;
+import com.rin.terrasense.client.autotest.ScanWorkspaceWriter;
 import com.rin.terrasense.network.PacketHandler;
 import com.rin.terrasense.network.PacketRequestScan;
 import net.minecraft.client.Minecraft;
@@ -14,8 +16,9 @@ public class ScanQueueManager {
     public static final ScanQueueManager INSTANCE = new ScanQueueManager();
 
     // 待处理的结构队列
-    private final Queue<ResourceLocation> queue = new LinkedList<>();
+    private final Queue<QueuedScan> queue = new LinkedList<>();
     private boolean isRunning = false;
+    private boolean autotestMode = false;
     private int totalTasks = 0;
     private int processedCount = 0;
 
@@ -24,16 +27,34 @@ public class ScanQueueManager {
         if (structures.isEmpty()) return;
 
         this.queue.clear();
-        this.queue.addAll(structures);
+        structures.forEach(id -> this.queue.add(new QueuedScan(id, "manual")));
         this.totalTasks = structures.size();
         this.processedCount = 0;
         this.isRunning = true;
+        this.autotestMode = false;
 
         Minecraft.getInstance().player.displayClientMessage(
                 Component.literal("§a[TerraSense] Batch started: " + totalTasks + " structures in queue."), false
         );
 
         // 开始处理第一个
+        processNext();
+    }
+
+    public void startAutotest(List<AutotestSample> samples) {
+        if (samples.isEmpty()) return;
+
+        this.queue.clear();
+        samples.forEach(sample -> this.queue.add(new QueuedScan(sample.structureId(), sample.sampleType())));
+        this.totalTasks = samples.size();
+        this.processedCount = 0;
+        this.isRunning = true;
+        this.autotestMode = true;
+
+        Minecraft.getInstance().player.displayClientMessage(
+                Component.literal("§a[TerraSense] Autotest queue started: " + totalTasks + " samples."), false
+        );
+
         processNext();
     }
 
@@ -44,16 +65,16 @@ public class ScanQueueManager {
             return;
         }
 
-        ResourceLocation nextId = queue.poll();
+        QueuedScan next = queue.poll();
         processedCount++;
 
         Minecraft.getInstance().player.displayClientMessage(
-                Component.literal("§e[" + processedCount + "/" + totalTasks + "] Requesting scan: " + nextId.toString()), true
+                Component.literal("§e[" + processedCount + "/" + totalTasks + "] Requesting scan: " + next.structureId), true
         );
 
         // 发送网络包请求服务端放置结构
         // 这会触发服务端的 StructurePlacer -> 返回 PacketSyncMeta -> 触发 AutoScanController
-        PacketHandler.INSTANCE.sendToServer(new PacketRequestScan(nextId.toString()));
+        PacketHandler.INSTANCE.sendToServer(new PacketRequestScan(next.structureId.toString(), next.sampleType));
     }
 
     // --- API: 由 AutoScanController 调用 ---
@@ -67,6 +88,10 @@ public class ScanQueueManager {
 
     private void finishBatch() {
         this.isRunning = false;
+        if (autotestMode) {
+            ScanWorkspaceWriter.INSTANCE.finish();
+        }
+        this.autotestMode = false;
         Minecraft.getInstance().player.displayClientMessage(
                 Component.literal("§a[TerraSense] Batch Scan Complete! All " + totalTasks + " structures processed."), false
         );
@@ -75,9 +100,12 @@ public class ScanQueueManager {
     // 如果需要中断任务可以调用这个
     public void stop() {
         this.isRunning = false;
+        this.autotestMode = false;
         this.queue.clear();
         Minecraft.getInstance().player.displayClientMessage(
                 Component.literal("§c[TerraSense] Batch scan stopped manually."), false
         );
     }
+
+    private record QueuedScan(ResourceLocation structureId, String sampleType) {}
 }

@@ -111,6 +111,12 @@ gradle-app.setting
 
 **/build/
 
+# Node/Vite tool workspaces
+node_modules/
+**/node_modules/
+**/dist/
+*.tsbuildinfo
+
 # Common working directory
 run/
 runs/

@@ -5,12 +5,14 @@ import com.rin.terrasense.data.StructureMetadata;
 import com.rin.terrasense.network.PacketHandler;
 import com.rin.terrasense.network.PacketSyncMeta;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.block.JigsawBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.JigsawBlockEntity;
@@ -31,6 +33,10 @@ public class StructurePlacer {
     public static final BlockPos ORIGIN = new BlockPos(0, 300, 0);
 
     public static void placeAndAnalyze(ServerPlayer player, String structIdStr) {
+        placeAndAnalyze(player, structIdStr, "manual");
+    }
+
+    public static void placeAndAnalyze(ServerPlayer player, String structIdStr, String sampleType) {
         ServerLevel level = player.serverLevel();
         ResourceLocation id = new ResourceLocation(structIdStr);
 
@@ -42,6 +48,9 @@ public class StructurePlacer {
             String errorMsg = "Error: Structure not found: " + structIdStr;
             player.sendSystemMessage(Component.literal("§c" + errorMsg));
             LOGGER.error("[TerraSense] " + errorMsg);
+            PacketHandler.INSTANCE.send(PacketDistributor.PLAYER.with(() -> player), new PacketSyncMeta(
+                    StructureMetadata.failed(structIdStr, sampleType, errorMsg)
+            ));
             return;
         }
         StructureTemplate template = templateOpt.get();
@@ -65,69 +74,52 @@ public class StructurePlacer {
 
         // 5. 分析数据 & 控制台输出
         Map<String, Integer> palette = new HashMap<>();
-        List<StructureMetadata.JigsawInfo> jigsawList = new ArrayList<>(); // 【新增】
+        List<StructureMetadata.JigsawInfo> jigsawList = new ArrayList<>();
 
-        BlockPos.betweenClosedStream(ORIGIN, ORIGIN.offset(size.getX(), size.getY(), size.getZ())).forEach(p -> {
+        BlockPos.betweenClosedStream(ORIGIN, ORIGIN.offset(size.getX() - 1, size.getY() - 1, size.getZ() - 1)).forEach(p -> {
             BlockState state = level.getBlockState(p);
-            // ... Palette 统计保持不变 ...
-
-            // 检测拼图方块
-            if (state.is(Blocks.JIGSAW)) {
-                BlockEntity be = level.getBlockEntity(p);
-                if (be instanceof JigsawBlockEntity) {
-                    String name = "unknown";
-                    String target = "unknown";
-                    String pool = "";
-                    String facing = state.getValue(net.minecraft.world.level.block.JigsawBlock.ORIENTATION).toString();
-
-                    try {
-                        CompoundTag tag = be.saveWithoutMetadata();
-                        if (tag.contains("name")) name = tag.getString("name");
-                        if (tag.contains("target")) target = tag.getString("target");
-                        if (tag.contains("pool")) pool = tag.getString("pool");
-                    } catch (Exception ignored) {}
-
-                    // 计算相对坐标
-                    BlockPos relativePos = p.subtract(ORIGIN);
-
-                    // 【新增】添加到列表
-                    jigsawList.add(new StructureMetadata.JigsawInfo(name, target, pool, facing, relativePos));
-
-                    LOGGER.info("Jigsaw found: {} -> {} (pool={})", name, target, pool);
-                }
-            }
-        });
-
-        // 遍历所有方块
-        BlockPos.betweenClosedStream(ORIGIN, ORIGIN.offset(size.getX(), size.getY(), size.getZ())).forEach(p -> {
-            BlockState state = level.getBlockState(p);
-
-            // 统计 Palette
             if (!state.isAir() && !state.is(Blocks.STRUCTURE_VOID)) {
                 String key = state.getBlock().getDescriptionId();
                 palette.put(key, palette.getOrDefault(key, 0) + 1);
             }
 
-            // 检测拼图方块并输出日志
             if (state.is(Blocks.JIGSAW)) {
                 BlockEntity be = level.getBlockEntity(p);
                 if (be instanceof JigsawBlockEntity) {
-                    // 读取 NBT 数据
                     String name = "unknown";
                     String target = "unknown";
                     String pool = "";
-                    String facing = state.getValue(net.minecraft.world.level.block.JigsawBlock.ORIENTATION).toString();
+                    String joint = "";
+                    String finalState = "";
+                    String orientationRaw = state.getValue(JigsawBlock.ORIENTATION).toString();
+                    Direction front = JigsawBlock.getFrontFacing(state);
+                    Direction top = JigsawBlock.getTopFacing(state);
 
                     try {
                         CompoundTag tag = be.saveWithoutMetadata();
                         if (tag.contains("name")) name = tag.getString("name");
                         if (tag.contains("target")) target = tag.getString("target");
                         if (tag.contains("pool")) pool = tag.getString("pool");
+                        if (tag.contains("joint")) joint = tag.getString("joint");
+                        if (tag.contains("final_state")) finalState = tag.getString("final_state");
                     } catch (Exception ignored) {}
 
-                    // --- 核心修改：直接打印到控制台，不再生成实体 ---
-                    LOGGER.info("[TerraSense] Found Jigsaw Socket at {}: Name='{}', Target='{}', Pool='{}', Facing='{}'",
-                            p.toShortString(), name, target, pool, facing);
+                    BlockPos relativePos = p.subtract(ORIGIN);
+
+                    jigsawList.add(new StructureMetadata.JigsawInfo(
+                            name,
+                            target,
+                            pool,
+                            orientationRaw,
+                            front.getName(),
+                            top.getName(),
+                            joint,
+                            finalState,
+                            relativePos
+                    ));
+
+                    LOGGER.info("[TerraSense] Found Jigsaw Socket at {}: Name='{}', Target='{}', Pool='{}', Orientation='{}', Front='{}', Top='{}'",
+                            p.toShortString(), name, target, pool, orientationRaw, front.getName(), top.getName());
                 }
             }
         });
@@ -135,7 +127,7 @@ public class StructurePlacer {
         player.sendSystemMessage(Component.literal("§aStructure analyzed! Check console for sockets. Teleporting..."));
 
         // 6. 发回元数据给客户端，触发截图流程
-        StructureMetadata meta = new StructureMetadata(structIdStr, size.getX(), size.getY(), size.getZ(), palette, jigsawList);
+        StructureMetadata meta = StructureMetadata.success(structIdStr, sampleType, size.getX(), size.getY(), size.getZ(), palette, jigsawList);
         PacketHandler.INSTANCE.send(PacketDistributor.PLAYER.with(() -> player), new PacketSyncMeta(meta));
     }
 }

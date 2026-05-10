@@ -3,6 +3,7 @@ package com.rin.terrasense.client.scanner;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.rin.terrasense.ai.KimiClient;
+import com.rin.terrasense.client.autotest.ScanWorkspaceWriter;
 import com.rin.terrasense.data.StructureMetadata;
 import com.rin.terrasense.server.StructurePlacer;
 import com.rin.terrasense.utils.CameraDirector;
@@ -25,6 +26,7 @@ public class AutoScanController {
     private State state = State.IDLE;
     private int timer = 0;
     private StructureMetadata currentMeta;
+    private boolean workspaceMode = false;
 
     // 用于“钉”住玩家的位置
     private Vec3 targetPos = null;
@@ -49,6 +51,11 @@ public class AutoScanController {
 
         switch (state) {
             case WAITING_SERVER_RENDER:
+                if (currentMeta.hasError()) {
+                    handleScanFailure(client, currentMeta.error);
+                    transition(State.FINISH);
+                    break;
+                }
                 // 等待服务端放置
                 if (timer > 40) {
                     // 为了防止UI干扰截图，隐藏GUI
@@ -67,7 +74,7 @@ public class AutoScanController {
 
             case WAIT_RENDER_1:
                 if (timer > 40) { // 等 2秒
-                    takeScreenshot(client, "_angle_1");
+                    takeScreenshot(client, 1);
                     transition(State.SETUP_VIEW_2);
                 }
                 break;
@@ -80,39 +87,13 @@ public class AutoScanController {
             case WAIT_RENDER_2:
                 // 等待第二张图渲染
                 if (timer > 40) {
-                    takeScreenshot(client, "_angle_2");
+                    takeScreenshot(client, 2);
                     transition(State.EXPORT);
                 }
                 break;
 
             case EXPORT:
-                String safeId = sanitize(currentMeta.structureId);
-                // 基础目录
-                File scanDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + safeId);
-
-                // 1. 导出 JSON (JSON 是我们自己写的，不会强制加 screenshots 文件夹)
-                File jsonFile = new File(scanDir, "data.json");
-                if (!jsonFile.exists()) {
-                    exportJson(client, jsonFile);
-                }
-
-                // 2. 检查图片 (Minecraft 强制加了 screenshots 文件夹，所以我们去那里找)
-                File screenshotsSubDir = new File(scanDir, "screenshots");
-                File imgFile = new File(screenshotsSubDir, safeId + "_angle_1.png");
-
-                if (imgFile.exists()) {
-                    // 找到了！触发 AI
-                    performAIAnalysis(client, jsonFile, imgFile);
-                    transition(State.FINISH);
-                } else {
-                    // 超时处理
-                    if (timer > 100) {
-                        client.player.displayClientMessage(Component.literal("§c[TerraSense] Error: Screenshot not found!"), false);
-                        System.err.println("Expected but missing: " + imgFile.getAbsolutePath());
-                        // 强制结束，避免卡死
-                        transition(State.FINISH);
-                    }
-                }
+                exportCurrentScan(client);
                 break;
 
             case FINISH:
@@ -133,6 +114,10 @@ public class AutoScanController {
 
     public void startClientScan(StructureMetadata meta) {
         this.currentMeta = meta;
+        this.workspaceMode = ScanWorkspaceWriter.INSTANCE.isWorkspaceMode();
+        if (workspaceMode) {
+            ScanWorkspaceWriter.INSTANCE.markScanning(meta);
+        }
         this.timer = 0;
         this.state = State.WAITING_SERVER_RENDER;
     }
@@ -164,19 +149,21 @@ public class AutoScanController {
         client.levelRenderer.allChanged();
     }
 
-    private void takeScreenshot(Minecraft client, String suffix) {
-        // 使用 getAbsoluteFile() 去掉路径里的 "."
-        File scanDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + sanitize(currentMeta.structureId));
-
-        // 确保目录存在
-        if (!scanDir.exists()) scanDir.mkdirs();
-
-        String fileName = sanitize(currentMeta.structureId) + suffix + ".png";
+    private void takeScreenshot(Minecraft client, int angleIndex) {
+        File outputDir;
+        String fileName;
+        if (workspaceMode) {
+            outputDir = ScanWorkspaceWriter.INSTANCE.structureDir(currentMeta);
+            fileName = angleIndex == 1 ? "angle_01.png" : "angle_02.png";
+        } else {
+            outputDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + sanitize(currentMeta.structureId));
+            fileName = sanitize(currentMeta.structureId) + "_angle_" + angleIndex + ".png";
+        }
+        if (!outputDir.exists()) outputDir.mkdirs();
 
         try {
-            // 注意：Minecraft 会自动在 scanDir 下面创建一个 "screenshots" 文件夹！
             Screenshot.grab(
-                    scanDir,
+                    outputDir,
                     fileName,
                     client.getMainRenderTarget(),
                     (msg) -> {
@@ -206,6 +193,53 @@ public class AutoScanController {
 
     public boolean isScanning() {
         return state != State.IDLE;
+    }
+
+    private void exportCurrentScan(Minecraft client) {
+        if (workspaceMode) {
+            File imgFile = ScanWorkspaceWriter.INSTANCE.screenshotFile(currentMeta, 1);
+            File imgFile2 = ScanWorkspaceWriter.INSTANCE.screenshotFile(currentMeta, 2);
+            if (imgFile.exists() && imgFile2.exists()) {
+                ScanWorkspaceWriter.INSTANCE.writeData(currentMeta);
+                ScanWorkspaceWriter.INSTANCE.writeScanConfig(currentMeta);
+                ScanWorkspaceWriter.INSTANCE.markScreenshot(currentMeta);
+                transition(State.FINISH);
+            } else if (timer > 100) {
+                String message = "Screenshot not found: " + imgFile.getAbsolutePath() + " / " + imgFile2.getAbsolutePath();
+                handleScanFailure(client, message);
+                transition(State.FINISH);
+            }
+            return;
+        }
+
+        String safeId = sanitize(currentMeta.structureId);
+        File scanDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + safeId);
+        File jsonFile = new File(scanDir, "data.json");
+        if (!jsonFile.exists()) {
+            exportJson(client, jsonFile);
+        }
+
+        File screenshotsSubDir = new File(scanDir, "screenshots");
+        File imgFile = new File(screenshotsSubDir, safeId + "_angle_1.png");
+
+        if (imgFile.exists()) {
+            performAIAnalysis(client, jsonFile, imgFile);
+            transition(State.FINISH);
+        } else if (timer > 100) {
+            client.player.displayClientMessage(Component.literal("§c[TerraSense] Error: Screenshot not found!"), false);
+            System.err.println("Expected but missing: " + imgFile.getAbsolutePath());
+            transition(State.FINISH);
+        }
+    }
+
+    private void handleScanFailure(Minecraft client, String error) {
+        String message = error == null || error.isBlank() ? "unknown scan failure" : error;
+        if (workspaceMode) {
+            ScanWorkspaceWriter.INSTANCE.markFailed(currentMeta, message);
+        }
+        if (client.player != null) {
+            client.player.displayClientMessage(Component.literal("§c[TerraSense] " + message), false);
+        }
     }
 
     private void performAIAnalysis(Minecraft client, File jsonFile, File screenshotFile) {
