@@ -3,12 +3,14 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const { pathToFileURL } = require("url");
 const { spawn } = require("child_process");
 
 let currentProcess = null;
 let currentRun = null;
 let currentStudioProcess = null;
 let currentStudioRun = null;
+let currentAiTagRun = null;
 
 const TOOLS = [
   {
@@ -66,6 +68,37 @@ const TOOLS = [
     name: "terrasense_studio_v2_stop",
     description: "Stop the current TerraSense Studio v2 process.",
     inputSchema: { type: "object", properties: {} }
+  },
+  {
+    name: "terrasense_ai_tag_v3_start",
+    description: "Start TerraSense v3 AI suggestion batch tagging for a ScanWorkspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectRoot: { type: "string", description: "TerraSense repository root. Defaults to parent of mcp-server." },
+        workspacePath: { type: "string", description: "ScanWorkspace directory. Defaults to run/terrasense_workspace/autotest/latest." },
+        mode: { type: "string", enum: ["mock", "kimi_vision"], description: "AI provider mode. Defaults to mock." },
+        target: { type: "string", enum: ["all", "missing", "selected"], description: "Structures to process. Defaults to all." },
+        safeStructureIds: { type: "array", items: { type: "string" }, description: "Selected safe structure ids when target=selected." },
+        concurrency: { type: "number", description: "Batch concurrency. Defaults to 1." }
+      }
+    }
+  },
+  {
+    name: "terrasense_ai_tag_v3_status",
+    description: "Return TerraSense v3 AI suggestion batch status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        jobId: { type: "string", description: "Job id. Defaults to last v3 AI tag job." },
+        workspacePath: { type: "string", description: "ScanWorkspace directory. Defaults to last v3 AI tag workspace." }
+      }
+    }
+  },
+  {
+    name: "terrasense_ai_tag_v3_stop",
+    description: "Cancel the current TerraSense v3 AI suggestion batch job.",
+    inputSchema: { type: "object", properties: { jobId: { type: "string" } } }
   }
 ];
 
@@ -136,6 +169,12 @@ async function callTool(name, args) {
       return studioStatus(args);
     case "terrasense_studio_v2_stop":
       return stopStudio();
+    case "terrasense_ai_tag_v3_start":
+      return startAiTag(args);
+    case "terrasense_ai_tag_v3_status":
+      return aiTagStatus(args);
+    case "terrasense_ai_tag_v3_stop":
+      return stopAiTag(args);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -332,6 +371,73 @@ function stopStudio() {
   return jsonResult({ stopped: true, pid });
 }
 
+async function startAiTag(args = {}) {
+  const projectRoot = resolveProjectRoot(args.projectRoot);
+  const workspacePath = path.resolve(projectRoot, args.workspacePath || process.env.TERRASENSE_STUDIO_WORKSPACE || defaultWorkspacePath(projectRoot));
+  if (!fs.existsSync(workspacePath) || !fs.statSync(workspacePath).isDirectory()) {
+    throw new Error(`ScanWorkspace not found: ${workspacePath}`);
+  }
+  if (!fs.existsSync(path.join(workspacePath, "scan_manifest.json"))) {
+    throw new Error(`scan_manifest.json not found in workspace: ${workspacePath}`);
+  }
+
+  const studio = await importStudioServer(projectRoot);
+  const job = studio.createAiSuggestionJob(workspacePath, {
+    mode: args.mode || "mock",
+    target: args.target || "all",
+    safeStructureIds: args.safeStructureIds || [],
+    concurrency: args.concurrency || 1
+  });
+  currentAiTagRun = {
+    projectRoot,
+    workspacePath,
+    jobId: job.job_id,
+    mode: job.mode,
+    target: job.target,
+    startedAt: new Date().toISOString()
+  };
+  return jsonResult({
+    jobId: job.job_id,
+    status: job.status,
+    mode: job.mode,
+    target: job.target,
+    total: job.total,
+    workspacePath
+  });
+}
+
+async function aiTagStatus(args = {}) {
+  const projectRoot = resolveProjectRoot(args.projectRoot);
+  const workspacePath = path.resolve(args.workspacePath || currentAiTagRun?.workspacePath || defaultWorkspacePath(projectRoot));
+  const jobId = args.jobId || currentAiTagRun?.jobId;
+  const manifestPath = path.join(workspacePath, "scan_manifest.json");
+  const manifest = readJsonIfExists(manifestPath);
+  let job = null;
+  if (jobId) {
+    const studio = await importStudioServer(currentAiTagRun?.projectRoot || projectRoot);
+    job = studio.getAiSuggestionJob(jobId);
+  }
+  return jsonResult({
+    job,
+    workspacePath,
+    manifestPath,
+    manifestExists: !!manifest,
+    aiSuggestionCount: countAiSuggestions(workspacePath, manifest),
+    manifest
+  });
+}
+
+async function stopAiTag(args = {}) {
+  const jobId = args.jobId || currentAiTagRun?.jobId;
+  if (!jobId) {
+    return jsonResult({ stopped: false, message: "No TerraSense v3 AI tag job has been started." });
+  }
+  const projectRoot = currentAiTagRun?.projectRoot || resolveProjectRoot(args.projectRoot);
+  const studio = await importStudioServer(projectRoot);
+  const job = studio.cancelAiSuggestionJob(jobId);
+  return jsonResult({ stopped: true, job });
+}
+
 function resolveProjectRoot(input) {
   if (input) return path.resolve(input);
   return path.resolve(__dirname, "..");
@@ -348,6 +454,22 @@ function rmrf(target) {
 function readJsonIfExists(file) {
   if (!fs.existsSync(file)) return null;
   return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+async function importStudioServer(projectRoot) {
+  const serverPath = path.join(projectRoot, "studio", "server.mjs");
+  if (!fs.existsSync(serverPath)) throw new Error(`Studio server not found: ${serverPath}`);
+  return import(pathToFileURL(serverPath).href);
+}
+
+function countAiSuggestions(workspacePath, manifest) {
+  if (!manifest?.structures) return 0;
+  let count = 0;
+  for (const entry of manifest.structures) {
+    const aiPath = entry.paths?.ai_suggestion || path.join("structures", entry.safe_structure_id, "ai_suggestion.json");
+    if (fs.existsSync(path.join(workspacePath, aiPath))) count += 1;
+  }
+  return count;
 }
 
 function jsonResult(value) {

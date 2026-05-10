@@ -3,8 +3,10 @@ import { createRoot } from "react-dom/client";
 import {
   BadgeCheck,
   BookOpen,
+  Bot,
   Boxes,
   Check,
+  CopyCheck,
   FileJson,
   Image as ImageIcon,
   Loader2,
@@ -13,11 +15,14 @@ import {
   Save,
   Search,
   SlidersHorizontal,
+  Sparkles,
+  Wand2,
   X
 } from "lucide-react";
 import "./styles.css";
 
 type VocabType = "function" | "style" | "placement" | "usage" | "template_role" | "quality";
+type AiMode = "mock" | "kimi_vision";
 type ReviewState = "pending" | "approved" | "rejected" | "needs_review";
 type TermStatus = "proposed" | "approved" | "deprecated" | "merged";
 
@@ -37,6 +42,8 @@ type ManifestEntry = {
 
 type StructureSummary = ManifestEntry & {
   review_state: ReviewState;
+  ai_suggestion_mode: AiMode | null;
+  ai_suggestion_updated_at: string | null;
   updated_at: string | null;
 };
 
@@ -45,6 +52,7 @@ type StructureDetail = {
   data: Record<string, unknown> | null;
   scan_config: Record<string, unknown> | null;
   review: Review;
+  ai_suggestion: AiSuggestion | null;
   screenshots: { path: string; url: string; exists: boolean }[];
 };
 
@@ -73,6 +81,44 @@ type Review = {
   vocabulary_refs: { vocab_type: VocabType; term_id: string; label: string; status: TermStatus }[];
   manual_notes: string;
   updated_at: string | null;
+};
+
+type AiSuggestionItem = {
+  term_id: string;
+  label: string;
+  status: TermStatus;
+  confidence: number;
+  evidence: string;
+  source_label: string;
+};
+
+type AiSuggestion = {
+  mode: AiMode;
+  model: string;
+  created_at: string;
+  inputs: Record<string, unknown>;
+  suggested_curation: Record<VocabType, AiSuggestionItem[]>;
+  confidence: Record<string, number>;
+  evidence: { type: string; text: string }[];
+  warnings: string[];
+};
+
+type AiJob = {
+  job_id: string;
+  status: string;
+  mode: AiMode;
+  target: string;
+  workspace_path: string;
+  total: number;
+  completed_count: number;
+  failed_count: number;
+  completed: { safe_structure_id: string; path: string; created_at: string }[];
+  failed: { safe_structure_id: string; error: string }[];
+  current: string | null;
+  errors: string[];
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
 };
 
 type WorkspaceSummary = {
@@ -120,6 +166,9 @@ function App() {
   const [activeJson, setActiveJson] = useState<"data" | "scan_config">("data");
   const [newTerm, setNewTerm] = useState<{ vocab_type: VocabType; label: string }>({ vocab_type: "function", label: "" });
   const [saving, setSaving] = useState(false);
+  const [aiBusy, setAiBusy] = useState<AiMode | "">("");
+  const [batchBusy, setBatchBusy] = useState<AiMode | "">("");
+  const [batchJob, setBatchJob] = useState<AiJob | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>("");
 
@@ -158,6 +207,31 @@ function App() {
       })
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!batchJob || ["completed", "completed_with_errors", "failed", "cancelled"].includes(batchJob.status)) {
+      setBatchBusy("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      fetchJson<AiJob>(`/api/ai-suggestions/jobs/${encodeURIComponent(batchJob.job_id)}`)
+        .then((value) => {
+          setBatchJob(value);
+          if (["completed", "completed_with_errors", "failed", "cancelled"].includes(value.status)) {
+            setBatchBusy("");
+            void refresh();
+            if (selectedId) {
+              fetchJson<StructureDetail>(`/api/structures/${encodeURIComponent(selectedId)}`).then(setDetail).catch(() => {});
+            }
+          }
+        })
+        .catch((err) => {
+          setBatchBusy("");
+          setError(err instanceof Error ? err.message : String(err));
+        });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [batchJob, refresh, selectedId]);
 
   const selectedSummary = structures.find((item) => item.safe_structure_id === selectedId) || null;
   const filteredStructures = useMemo(() => {
@@ -222,6 +296,59 @@ function App() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const runSingleAi = async (mode: AiMode) => {
+    if (!selectedId) return;
+    setAiBusy(mode);
+    setError("");
+    try {
+      const response = await fetchJson<{ ai_suggestion: AiSuggestion }>(`/api/structures/${encodeURIComponent(selectedId)}/ai-suggestion`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode })
+      });
+      setDetail((current) => current ? { ...current, ai_suggestion: response.ai_suggestion } : current);
+      const vocabularyValue = await fetchJson<Vocabulary>("/api/vocabulary");
+      setVocabulary(vocabularyValue);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAiBusy("");
+    }
+  };
+
+  const runBatchAi = async (mode: AiMode) => {
+    setBatchBusy(mode);
+    setError("");
+    try {
+      const response = await fetchJson<AiJob>("/api/ai-suggestions/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, target: "all", concurrency: 1 })
+      });
+      setBatchJob(response);
+    } catch (err) {
+      setBatchBusy("");
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const adoptAiSuggestion = () => {
+    const suggestion = detail?.ai_suggestion;
+    if (!suggestion) return;
+    setDraftReview((current) => {
+      if (!current) return current;
+      const nextCuration = { ...current.curation };
+      for (const type of VOCAB_TYPES) {
+        nextCuration[type.id] = suggestion.suggested_curation[type.id]?.map((item) => item.term_id) || [];
+      }
+      return {
+        ...current,
+        curation: nextCuration
+      };
+    });
   };
 
   const toggleTerm = (type: VocabType, termId: string, forceOn?: boolean) => {
@@ -290,7 +417,10 @@ function App() {
               onClick={() => setSelectedId(item.safe_structure_id)}
             >
               <span className="row-title">{item.structure_id}</span>
-              <span className="row-meta">{item.sample_type} · {labelForState(item.review_state)}</span>
+              <span className="row-meta">
+                {item.sample_type} · {labelForState(item.review_state)}
+                {item.ai_suggestion_mode ? ` · AI ${item.ai_suggestion_mode}` : ""}
+              </span>
             </button>
           ))}
         </div>
@@ -358,6 +488,89 @@ function App() {
           ))}
         </div>
 
+        <section className="ai-box">
+          <div className="ai-toolbar">
+            <button onClick={() => void runSingleAi("mock")} disabled={!selectedId || !!aiBusy}>
+              {aiBusy === "mock" ? <Loader2 className="spin" size={15} /> : <Wand2 size={15} />}
+              Mock 初标
+            </button>
+            <button onClick={() => void runSingleAi("kimi_vision")} disabled={!selectedId || !!aiBusy}>
+              {aiBusy === "kimi_vision" ? <Loader2 className="spin" size={15} /> : <Sparkles size={15} />}
+              Kimi 初标
+            </button>
+          </div>
+
+          <div className="ai-toolbar">
+            <button onClick={() => void runBatchAi("mock")} disabled={!!batchBusy}>
+              {batchBusy === "mock" ? <Loader2 className="spin" size={15} /> : <Bot size={15} />}
+              批量 Mock
+            </button>
+            <button onClick={() => void runBatchAi("kimi_vision")} disabled={!!batchBusy}>
+              {batchBusy === "kimi_vision" ? <Loader2 className="spin" size={15} /> : <Sparkles size={15} />}
+              批量 Kimi
+            </button>
+          </div>
+
+          {batchJob && (
+            <div className="ai-job">
+              <span>{batchJob.status}</span>
+              <span>{batchJob.completed_count}/{batchJob.total}</span>
+              {batchJob.failed_count > 0 && <span>{batchJob.failed_count} failed</span>}
+            </div>
+          )}
+
+          {detail?.ai_suggestion ? (
+            <div className="ai-suggestion">
+              <div className="ai-suggestion-head">
+                <div>
+                  <strong>{detail.ai_suggestion.mode}</strong>
+                  <span>{detail.ai_suggestion.model}</span>
+                </div>
+                <button className="secondary-button" onClick={adoptAiSuggestion}>
+                  <CopyCheck size={15} />
+                  采纳 AI 建议
+                </button>
+              </div>
+
+              <div className="ai-term-groups">
+                {VOCAB_TYPES.map((type) => {
+                  const items = detail.ai_suggestion?.suggested_curation[type.id] || [];
+                  if (!items.length) return null;
+                  return (
+                    <section key={type.id} className="ai-term-group">
+                      <h3>{type.label}</h3>
+                      <div className="ai-chip-list">
+                        {items.map((item) => (
+                          <span key={`${type.id}-${item.term_id}`} className="ai-chip">
+                            {item.label}
+                            <em>{Math.round(item.confidence * 100)}%</em>
+                          </span>
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+
+              {detail.ai_suggestion.evidence.length > 0 && (
+                <div className="ai-evidence">
+                  {detail.ai_suggestion.evidence.slice(0, 4).map((item, index) => (
+                    <p key={`${item.type}-${index}`}><strong>{item.type}</strong> {item.text}</p>
+                  ))}
+                </div>
+              )}
+
+              {detail.ai_suggestion.warnings.length > 0 && (
+                <div className="ai-warnings">
+                  {detail.ai_suggestion.warnings.map((warning) => <p key={warning}>{warning}</p>)}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="ai-empty">暂无 AI 初标</div>
+          )}
+        </section>
+
         <div className="term-create">
           <select value={newTerm.vocab_type} onChange={(event) => setNewTerm({ ...newTerm, vocab_type: event.target.value as VocabType })}>
             {VOCAB_TYPES.map((type) => <option key={type.id} value={type.id}>{type.label}</option>)}
@@ -393,7 +606,7 @@ function App() {
 
         <div className="review-footer">
           <span>{draftReview?.manual_override ? "manual override" : "auto"}</span>
-          <span><X size={13} /> AI skipped</span>
+          <span><X size={13} /> AI suggestion is draft</span>
         </div>
       </section>
     </main>

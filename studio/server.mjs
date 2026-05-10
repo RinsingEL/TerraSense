@@ -9,6 +9,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VOCAB_TYPES = ["function", "style", "placement", "usage", "template_role", "quality"];
 const TERM_STATUSES = ["proposed", "approved", "deprecated", "merged"];
 const REVIEW_STATES = ["pending", "approved", "rejected", "needs_review"];
+const AI_MODES = ["mock", "kimi_vision"];
+const DEFAULT_KIMI_MODEL = "moonshot-v1-8k-vision-preview";
+const HORIZONTAL_FACINGS = new Set(["north", "south", "east", "west"]);
+const aiJobs = new Map();
 
 const DEFAULT_TERMS = [
   term("function", "residential", "居住", ["住宅", "房屋", "house"], "可供 NPC 或玩家居住的结构。"),
@@ -99,6 +103,25 @@ export async function routeRequest(req, res, state) {
     return;
   }
 
+  const aiSuggestionMatch = url.pathname.match(/^\/api\/structures\/([^/]+)\/ai-suggestion$/);
+  if (aiSuggestionMatch && req.method === "POST") {
+    const body = await readRequestJson(req);
+    sendJson(res, 200, await writeAiSuggestion(state.workspaceRoot, decodeURIComponent(aiSuggestionMatch[1]), body));
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/ai-suggestions/batch") {
+    const body = await readRequestJson(req);
+    sendJson(res, 202, createAiSuggestionJob(state.workspaceRoot, body));
+    return;
+  }
+
+  const aiJobMatch = url.pathname.match(/^\/api\/ai-suggestions\/jobs\/([^/]+)$/);
+  if (aiJobMatch && req.method === "GET") {
+    sendJson(res, 200, getAiSuggestionJob(decodeURIComponent(aiJobMatch[1])));
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/vocabulary") {
     sendJson(res, 200, ensureVocabulary(state.workspaceRoot));
     return;
@@ -149,6 +172,7 @@ export function readStructures(workspaceRoot) {
   return (manifest.structures || []).map((entry) => {
     const safeId = entry.safe_structure_id;
     const review = readJsonIfExists(workspaceRoot, entry.paths?.review || path.join("structures", safeId, "review.json"));
+    const aiSuggestion = readJsonIfExists(workspaceRoot, entry.paths?.ai_suggestion || path.join("structures", safeId, "ai_suggestion.json"));
     return {
       structure_id: entry.structure_id,
       safe_structure_id: safeId,
@@ -156,6 +180,8 @@ export function readStructures(workspaceRoot) {
       state: entry.state,
       paths: entry.paths,
       review_state: review?.review_state || "pending",
+      ai_suggestion_mode: aiSuggestion?.mode || null,
+      ai_suggestion_updated_at: aiSuggestion?.created_at || null,
       updated_at: review?.updated_at || null,
       error: entry.error || null
     };
@@ -171,6 +197,7 @@ export function readStructureDetail(workspaceRoot, safeId) {
   const data = readJsonIfExists(workspaceRoot, entry.paths?.data);
   const scanConfig = readJsonIfExists(workspaceRoot, entry.paths?.scan_config);
   const review = readJsonIfExists(workspaceRoot, entry.paths?.review) || defaultReview();
+  const aiSuggestion = readJsonIfExists(workspaceRoot, entry.paths?.ai_suggestion || path.join("structures", safeId, "ai_suggestion.json"));
   const screenshots = (entry.paths?.screenshots || []).map((shotPath) => ({
     path: shotPath,
     url: `/files/${encodePath(shotPath)}`,
@@ -182,6 +209,7 @@ export function readStructureDetail(workspaceRoot, safeId) {
     data,
     scan_config: scanConfig,
     review,
+    ai_suggestion: aiSuggestion,
     screenshots
   };
 }
@@ -197,6 +225,135 @@ export function writeStructureReview(workspaceRoot, safeId, body) {
   const reviewPath = entry.paths?.review || path.join("structures", safeId, "review.json");
   atomicWriteJson(resolveInside(workspaceRoot, reviewPath), review);
   return { review };
+}
+
+export async function writeAiSuggestion(workspaceRoot, safeId, body = {}) {
+  assertSafeSegment(safeId, "safe structure id");
+  const mode = normalizeAiMode(body.mode);
+  const manifest = readRequiredJson(workspaceRoot, "scan_manifest.json");
+  const entry = (manifest.structures || []).find((item) => item.safe_structure_id === safeId);
+  if (!entry) throw httpError(404, `Structure not found: ${safeId}`);
+
+  const context = readAiInputContext(workspaceRoot, entry);
+  const vocabulary = ensureVocabulary(workspaceRoot);
+  const rawSuggestion = mode === "mock"
+    ? buildMockRawSuggestion(context, body)
+    : await requestKimiVisionSuggestion(context, vocabulary, body);
+  const aiSuggestion = materializeAiSuggestion(workspaceRoot, context, vocabulary, rawSuggestion, mode);
+  const aiPath = entry.paths?.ai_suggestion || path.join("structures", safeId, "ai_suggestion.json");
+  atomicWriteJson(resolveInside(workspaceRoot, aiPath), aiSuggestion);
+
+  return {
+    ai_suggestion: aiSuggestion,
+    path: aiPath,
+    vocabulary_summary: vocabularySummary(ensureVocabulary(workspaceRoot))
+  };
+}
+
+export function createAiSuggestionJob(workspaceRoot, options = {}) {
+  const job = {
+    job_id: randomUUID(),
+    status: "queued",
+    mode: normalizeAiMode(options.mode),
+    target: normalizeAiTarget(options.target),
+    workspace_path: path.resolve(workspaceRoot),
+    total: 0,
+    completed: [],
+    failed: [],
+    errors: [],
+    current: null,
+    created_at: now(),
+    started_at: null,
+    completed_at: null,
+    cancel_requested: false
+  };
+  job.total = selectAiSuggestionTargets(workspaceRoot, options).length;
+  aiJobs.set(job.job_id, job);
+  queueMicrotask(() => {
+    runAiSuggestionBatch(workspaceRoot, options, job).catch((error) => {
+      job.status = "failed";
+      job.errors.push(error.message);
+      job.completed_at = now();
+    });
+  });
+  return serializeAiJob(job);
+}
+
+export function getAiSuggestionJob(jobId) {
+  const job = aiJobs.get(jobId);
+  if (!job) throw httpError(404, `AI suggestion job not found: ${jobId}`);
+  return serializeAiJob(job);
+}
+
+export function cancelAiSuggestionJob(jobId) {
+  const job = aiJobs.get(jobId);
+  if (!job) throw httpError(404, `AI suggestion job not found: ${jobId}`);
+  if (job.status === "queued" || job.status === "running") {
+    job.cancel_requested = true;
+    job.status = "cancelling";
+  }
+  return serializeAiJob(job);
+}
+
+export async function runAiSuggestionBatch(workspaceRoot, options = {}, job = null) {
+  const batchJob = job || {
+    job_id: randomUUID(),
+    status: "queued",
+    mode: normalizeAiMode(options.mode),
+    target: normalizeAiTarget(options.target),
+    workspace_path: path.resolve(workspaceRoot),
+    total: 0,
+    completed: [],
+    failed: [],
+    errors: [],
+    current: null,
+    created_at: now(),
+    started_at: null,
+    completed_at: null,
+    cancel_requested: false
+  };
+  if (!aiJobs.has(batchJob.job_id)) aiJobs.set(batchJob.job_id, batchJob);
+
+  const safeIds = selectAiSuggestionTargets(workspaceRoot, options);
+  const concurrency = Math.max(1, Math.min(Number(options.concurrency || 1), safeIds.length || 1));
+  let cursor = 0;
+
+  batchJob.mode = normalizeAiMode(options.mode);
+  batchJob.target = normalizeAiTarget(options.target);
+  batchJob.total = safeIds.length;
+  batchJob.status = "running";
+  batchJob.started_at = batchJob.started_at || now();
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (cursor < safeIds.length && !batchJob.cancel_requested) {
+      const safeId = safeIds[cursor];
+      cursor += 1;
+      batchJob.current = safeId;
+      try {
+        const result = await writeAiSuggestion(workspaceRoot, safeId, options);
+        batchJob.completed.push({
+          safe_structure_id: safeId,
+          path: result.path,
+          created_at: result.ai_suggestion.created_at
+        });
+      } catch (error) {
+        const failure = {
+          safe_structure_id: safeId,
+          error: error.message
+        };
+        batchJob.failed.push(failure);
+        batchJob.errors.push(`${safeId}: ${error.message}`);
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  batchJob.current = null;
+  batchJob.completed_at = now();
+  if (batchJob.cancel_requested) batchJob.status = "cancelled";
+  else if (batchJob.failed.length > 0) batchJob.status = "completed_with_errors";
+  else batchJob.status = "completed";
+  return serializeAiJob(batchJob);
 }
 
 export function ensureVocabulary(workspaceRoot) {
@@ -278,6 +435,361 @@ export function normalizeReview(input = {}, vocabulary = { terms: [] }) {
     manual_notes: cleanString(input.manual_notes),
     updated_at: now()
   };
+}
+
+function readAiInputContext(workspaceRoot, entry) {
+  const data = readJsonIfExists(workspaceRoot, entry.paths?.data) || {};
+  const scanConfig = readJsonIfExists(workspaceRoot, entry.paths?.scan_config) || {};
+  const screenshots = (entry.paths?.screenshots || []).filter((shotPath) => fs.existsSync(resolveInside(workspaceRoot, shotPath)));
+  return {
+    workspaceRoot,
+    entry,
+    safeId: entry.safe_structure_id,
+    structureId: entry.structure_id,
+    sampleType: entry.sample_type || scanConfig.sample_type || "single",
+    data,
+    scanConfig,
+    screenshots
+  };
+}
+
+function buildMockRawSuggestion(context) {
+  const pathHint = String(context.structureId || "").toLowerCase();
+  const palette = context.data?.palette || {};
+  const jigsaws = Array.isArray(context.data?.jigsaw_points) ? context.data.jigsaw_points : [];
+  const connectors = Array.isArray(context.data?.connectors) ? context.data.connectors : [];
+  const hasHorizontalConnector = connectors.some((item) => HORIZONTAL_FACINGS.has(cleanString(item?.facing).toLowerCase()));
+  const paletteText = Object.keys(palette).join(" ").toLowerCase();
+  const isWoodStone = /oak|wood|planks|log|cobblestone|stone/.test(paletteText);
+
+  const suggestions = makeTypeRecord();
+  const warnings = [];
+  const evidenceItems = [
+    evidence("hard_fact", `sample_type=${context.sampleType}`),
+    evidence("hard_fact", `size=${formatSize(context.data?.size)}`),
+    evidence("jigsaw", `${jigsaws.length} jigsaw points, ${connectors.length} horizontal connectors`)
+  ];
+
+  if (context.sampleType === "template") {
+    suggestions.function.push(rawTerm("交通", 0.76, "模板样本且通常承担道路或连接片段用途。"));
+    suggestions.usage.push(rawTerm("拼图模板", 0.9, "sample_type=template。"));
+    suggestions.template_role.push(rawTerm(hasHorizontalConnector ? "连接模板" : "拼图过渡片段", hasHorizontalConnector ? 0.82 : 0.58, "由 connector / jigsaw 信息推断模板角色。"));
+    suggestions.placement.push(rawTerm("街道边缘", 0.72, "道路类模板适合贴近街道或广场边缘。"));
+    suggestions.quality.push(rawTerm("需要复核", 0.66, "模板片段需要人工确认其在 pool 中的实际角色。"));
+  } else if (context.sampleType === "single_template") {
+    suggestions.function.push(rawTerm(pathHint.includes("house") ? "居住" : "功能设施", 0.78, "结构名与 palette 暗示可作为完整功能建筑。"));
+    suggestions.style.push(rawTerm(isWoodStone ? "木石混合" : "原版平原", 0.72, "palette 中主要材质指向该视觉风格。"));
+    suggestions.placement.push(rawTerm(hasHorizontalConnector ? "街道边缘" : "贴地放置", hasHorizontalConnector ? 0.76 : 0.65, "存在水平入口时更适合沿街布置。"));
+    suggestions.usage.push(rawTerm("单体结构", 0.72, "single_template 可作为完整结构审核。"));
+    suggestions.usage.push(rawTerm("拼图模板", 0.68, "single_template 仍保留 jigsaw 模板属性。"));
+    suggestions.template_role.push(rawTerm(hasHorizontalConnector ? "起始模板" : "拼图过渡片段", hasHorizontalConnector ? 0.62 : 0.55, "兼具单体与模板属性，需要人工确认入口职责。"));
+    suggestions.quality.push(rawTerm("可作为基准", 0.61, "体量完整，可作为 Studio 审核样本。"));
+  } else {
+    suggestions.function.push(rawTerm(pathHint.includes("shipwreck") ? "海难遗迹" : "地标", pathHint.includes("shipwreck") ? 0.71 : 0.64, "单体结构可作为区域视觉或探索目标。"));
+    suggestions.style.push(rawTerm(isWoodStone ? "木石混合" : "原版平原", 0.69, "palette 主材质给出视觉风格线索。"));
+    suggestions.placement.push(rawTerm("贴地放置", 0.63, "单体结构默认按地表或平台放置复核。"));
+    suggestions.usage.push(rawTerm("单体结构", 0.88, "sample_type=single。"));
+    suggestions.quality.push(rawTerm("需要复核", 0.7, "单体用途仍需人工判断是否进入绑定流程。"));
+  }
+
+  if (!hasHorizontalConnector && jigsaws.length > 0) {
+    warnings.push("存在 jigsaw 点但没有水平 connector，可能是垂直或内部拼接点。");
+  }
+  if (context.screenshots.length === 0) {
+    warnings.push("未找到截图，mock 初标只依据硬事实数据。");
+  }
+
+  return {
+    model: "terrasense-mock-v3",
+    suggestions,
+    evidence: evidenceItems,
+    warnings
+  };
+}
+
+async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
+  const apiKey = process.env.MOONSHOT_API_KEY;
+  if (!apiKey) throw httpError(400, "MOONSHOT_API_KEY is required for kimi_vision mode");
+  const { default: OpenAI } = await import("openai");
+  const client = new OpenAI({
+    apiKey,
+    baseURL: process.env.MOONSHOT_BASE_URL || "https://api.moonshot.cn/v1"
+  });
+  const model = options.model || process.env.AI_MODEL || DEFAULT_KIMI_MODEL;
+  const imageParts = await Promise.all(context.screenshots.slice(0, 2).map(async (shotPath) => {
+    const absolutePath = resolveInside(context.workspaceRoot, shotPath);
+    return {
+      type: "image_url",
+      image_url: {
+        url: `data:${contentType(path.extname(absolutePath))};base64,${fs.readFileSync(absolutePath).toString("base64")}`
+      }
+    };
+  }));
+  if (imageParts.length === 0) throw httpError(400, `No screenshots found for ${context.safeId}`);
+
+  const prompt = {
+    structure_id: context.structureId,
+    sample_type: context.sampleType,
+    data: context.data,
+    scan_config: context.scanConfig,
+    vocabulary: vocabulary.terms.map((item) => ({
+      term_id: item.term_id,
+      vocab_type: item.vocab_type,
+      label: item.label,
+      aliases: item.aliases,
+      status: item.status
+    }))
+  };
+  const completion = await client.chat.completions.create({
+    model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: "system",
+        content: "You label Minecraft structure screenshots for TerraSense Studio. Return strict JSON only."
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: [
+              "根据截图和硬事实数据给出结构初标。输出 JSON：",
+              '{"suggestions":{"function":[{"label":"","confidence":0.0,"reason":""}],"style":[],"placement":[],"usage":[],"template_role":[],"quality":[]},"evidence":[{"type":"vision","text":""}],"warnings":[]}',
+              "只能使用这些 vocab_type：function/style/placement/usage/template_role/quality。",
+              "可使用现有词表 label/alias；没有合适词时给出新的短 label。",
+              JSON.stringify(prompt)
+            ].join("\n")
+          },
+          ...imageParts
+        ]
+      }
+    ]
+  });
+  const rawText = completion.choices?.[0]?.message?.content || "";
+  const parsed = parseJsonFromModel(rawText);
+  return {
+    model,
+    suggestions: normalizeRawSuggestions(parsed.suggestions),
+    evidence: normalizeEvidence(parsed.evidence, rawText),
+    warnings: uniqueStrings(parsed.warnings || [])
+  };
+}
+
+function materializeAiSuggestion(workspaceRoot, context, vocabulary, rawSuggestion, mode) {
+  const suggestedCuration = makeTypeRecord();
+  const confidence = {};
+  const warnings = uniqueStrings(rawSuggestion.warnings || []);
+
+  for (const type of VOCAB_TYPES) {
+    for (const item of rawSuggestion.suggestions?.[type] || []) {
+      const resolved = resolveSuggestedTerm(workspaceRoot, vocabulary, type, item.label, item.reason);
+      suggestedCuration[type].push({
+        term_id: resolved.term.term_id,
+        label: resolved.term.label,
+        status: resolved.term.status,
+        confidence: clampConfidence(item.confidence),
+        evidence: cleanString(item.reason),
+        source_label: cleanString(item.label)
+      });
+      if (resolved.created) warnings.push(`已创建 proposed 词条：${resolved.term.term_id}`);
+    }
+    confidence[type] = averageConfidence(suggestedCuration[type]);
+  }
+  confidence.overall = averageConfidence(Object.values(suggestedCuration).flat());
+
+  return {
+    mode,
+    model: rawSuggestion.model || (mode === "mock" ? "terrasense-mock-v3" : process.env.AI_MODEL || DEFAULT_KIMI_MODEL),
+    created_at: now(),
+    inputs: {
+      structure_id: context.structureId,
+      safe_structure_id: context.safeId,
+      sample_type: context.sampleType,
+      data: context.entry.paths?.data || null,
+      scan_config: context.entry.paths?.scan_config || null,
+      screenshots: context.screenshots,
+      vocabulary_version: vocabulary.version,
+      vocabulary_term_count: vocabulary.terms.length
+    },
+    suggested_curation: suggestedCuration,
+    confidence,
+    evidence: normalizeEvidence(rawSuggestion.evidence),
+    warnings
+  };
+}
+
+function resolveSuggestedTerm(workspaceRoot, vocabulary, vocabType, label, description = "") {
+  const needle = normalizeAliasKey(label);
+  if (!needle) {
+    throw httpError(400, `AI suggestion label is empty for ${vocabType}`);
+  }
+  const latestVocabulary = ensureVocabulary(workspaceRoot);
+  const existing = latestVocabulary.terms.find((termValue) => {
+    if (termValue.vocab_type !== vocabType) return false;
+    return normalizeAliasKey(termValue.term_id) === needle
+      || normalizeAliasKey(termValue.label) === needle
+      || (termValue.aliases || []).some((alias) => normalizeAliasKey(alias) === needle);
+  });
+  if (existing) return { term: existing, created: false };
+
+  const baseId = buildTermId(vocabType, label);
+  let termId = baseId;
+  let suffix = 2;
+  while (latestVocabulary.terms.some((termValue) => termValue.term_id === termId)) {
+    termId = `${baseId}_${suffix}`;
+    suffix += 1;
+  }
+  const termValue = normalizeTerm({
+    term_id: termId,
+    vocab_type: vocabType,
+    label,
+    aliases: [],
+    status: "proposed",
+    description: cleanString(description) || "AI 初标自动创建，等待人工确认。",
+    merge_into: null
+  }, latestVocabulary);
+  latestVocabulary.terms.push(termValue);
+  latestVocabulary.updated_at = now();
+  atomicWriteJson(resolveInside(workspaceRoot, "vocabulary.json"), latestVocabulary);
+  vocabulary.version = latestVocabulary.version;
+  vocabulary.terms = latestVocabulary.terms;
+  vocabulary.updated_at = latestVocabulary.updated_at;
+  return { term: termValue, created: true };
+}
+
+function selectAiSuggestionTargets(workspaceRoot, options = {}) {
+  const manifest = readRequiredJson(workspaceRoot, "scan_manifest.json");
+  const target = normalizeAiTarget(options.target);
+  const selected = new Set(uniqueStrings(options.safeStructureIds || options.safe_structure_ids || []));
+  return (manifest.structures || [])
+    .filter((entry) => {
+      if (target === "selected") return selected.has(entry.safe_structure_id);
+      if (target === "missing") {
+        const aiPath = entry.paths?.ai_suggestion || path.join("structures", entry.safe_structure_id, "ai_suggestion.json");
+        return !fs.existsSync(resolveInside(workspaceRoot, aiPath));
+      }
+      return true;
+    })
+    .map((entry) => entry.safe_structure_id);
+}
+
+function normalizeAiMode(mode = "mock") {
+  const value = cleanString(mode) || "mock";
+  if (!AI_MODES.includes(value)) throw httpError(400, `Invalid AI suggestion mode: ${value}`);
+  return value;
+}
+
+function normalizeAiTarget(target = "all") {
+  const value = cleanString(target) || "all";
+  if (!["all", "missing", "selected"].includes(value)) throw httpError(400, `Invalid AI suggestion target: ${value}`);
+  return value;
+}
+
+function serializeAiJob(job) {
+  return {
+    job_id: job.job_id,
+    status: job.status,
+    mode: job.mode,
+    target: job.target,
+    workspace_path: job.workspace_path,
+    total: job.total,
+    completed_count: job.completed.length,
+    failed_count: job.failed.length,
+    completed: job.completed,
+    failed: job.failed,
+    current: job.current,
+    errors: job.errors,
+    created_at: job.created_at,
+    started_at: job.started_at,
+    completed_at: job.completed_at
+  };
+}
+
+function normalizeRawSuggestions(input = {}) {
+  const suggestions = makeTypeRecord();
+  for (const type of VOCAB_TYPES) {
+    suggestions[type] = (Array.isArray(input?.[type]) ? input[type] : [])
+      .map((item) => rawTerm(item.label, item.confidence, item.reason || item.evidence))
+      .filter((item) => item.label);
+  }
+  return suggestions;
+}
+
+function normalizeEvidence(input = [], fallbackText = "") {
+  const values = Array.isArray(input) ? input : [];
+  const evidenceItems = values.map((item) => {
+    if (typeof item === "string") return evidence("model", item);
+    return evidence(item?.type || "model", item?.text || item?.reason || "");
+  }).filter((item) => item.text);
+  if (evidenceItems.length > 0) return evidenceItems;
+  return fallbackText ? [evidence("model_raw", fallbackText.slice(0, 500))] : [];
+}
+
+function parseJsonFromModel(rawText) {
+  const text = cleanString(rawText);
+  if (!text) throw httpError(502, "Vision model returned empty content");
+  try {
+    return JSON.parse(text);
+  } catch {
+    const match = text.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        return JSON.parse(match[0]);
+      } catch {
+        // fall through
+      }
+    }
+  }
+  throw httpError(502, "Vision model response is not valid JSON");
+}
+
+function rawTerm(label, confidence, reason = "") {
+  return {
+    label: cleanString(label),
+    confidence: clampConfidence(confidence),
+    reason: cleanString(reason)
+  };
+}
+
+function evidence(type, text) {
+  return {
+    type: cleanString(type) || "model",
+    text: cleanString(text)
+  };
+}
+
+function vocabularySummary(vocabulary) {
+  return {
+    version: vocabulary.version,
+    term_count: vocabulary.terms.length,
+    updated_at: vocabulary.updated_at
+  };
+}
+
+function formatSize(size) {
+  if (!size || typeof size !== "object") return "unknown";
+  return `${size.width || "?"}x${size.height || "?"}x${size.depth || "?"}`;
+}
+
+function averageConfidence(items) {
+  if (!items.length) return 0;
+  const value = items.reduce((sum, item) => sum + clampConfidence(item.confidence), 0) / items.length;
+  return Number(value.toFixed(3));
+}
+
+function clampConfidence(value) {
+  const numberValue = Number(value);
+  if (!Number.isFinite(numberValue)) return 0.5;
+  return Number(Math.max(0, Math.min(1, numberValue)).toFixed(3));
+}
+
+function normalizeAliasKey(value) {
+  return cleanString(value).toLowerCase().replace(/\s+/g, "");
+}
+
+function makeTypeRecord() {
+  return Object.fromEntries(VOCAB_TYPES.map((type) => [type, []]));
 }
 
 function normalizeVocabulary(vocabulary) {
