@@ -6,10 +6,12 @@
 
 ```bash
 npm install
-npm run dev -- --workspace ../run/terrasense_workspace/autotest/latest --port 31318
+node scripts/dev.mjs --workspace ../run/terrasense_workspace/autotest/latest --port 31318
 npm run build
-npm run server -- --workspace ../run/terrasense_workspace/autotest/latest --port 31317
+node server.mjs --workspace ../run/terrasense_workspace/autotest/latest --port 31317
 npm run test:api
 ```
 
-`npm run dev` 的 `--port` 是前端页面端口；API 默认使用 `31317`，也可用 `--api-port` 覆盖。构建后 `npm run server` 会在同一个端口提供 API 和静态页面。
+`node scripts/dev.mjs` 的 `--port` 是前端页面端口；API 默认使用 `31317`，也可用 `--api-port` 覆盖。构建后 `node server.mjs` 会在同一个端口提供 API 和静态页面。
+
+不要使用 `npm run dev -- --workspace ...` 传参；新版 npm 会把 `--workspace` 当成 npm 自己的 workspace 选项。

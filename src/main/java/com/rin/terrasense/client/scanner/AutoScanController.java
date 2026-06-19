@@ -7,6 +7,7 @@ import com.rin.terrasense.client.autotest.ScanWorkspaceWriter;
 import com.rin.terrasense.data.StructureMetadata;
 import com.rin.terrasense.server.StructurePlacer;
 import com.rin.terrasense.utils.CameraDirector;
+import com.rin.terrasense.utils.ScreenshotViews;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.network.chat.Component;
@@ -21,10 +22,11 @@ public class AutoScanController {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     // 增加 WAIT_IO 状态，用于等待文件写入
-    private enum State { IDLE, WAITING_SERVER_RENDER, SETUP_VIEW_1, WAIT_RENDER_1, SETUP_VIEW_2, WAIT_RENDER_2, EXPORT, FINISH }
+    private enum State { IDLE, WAITING_SERVER_RENDER, SETUP_VIEW, WAIT_RENDER, EXPORT, FINISH }
 
     private State state = State.IDLE;
     private int timer = 0;
+    private int viewIndex = 0;
     private StructureMetadata currentMeta;
     private boolean workspaceMode = false;
 
@@ -63,32 +65,21 @@ public class AutoScanController {
                     // 尝试切换旁观模式 (如果有权限) - 可选
                     client.player.connection.sendCommand("gamemode spectator");
 
-                    transition(State.SETUP_VIEW_1);
+                    viewIndex = 0;
+                    transition(State.SETUP_VIEW);
                 }
                 break;
 
-            case SETUP_VIEW_1:
-                setupCamera(client, 45.0f, 35.0f);
-                transition(State.WAIT_RENDER_1);
+            case SETUP_VIEW:
+                setupCamera(client, ScreenshotViews.all().get(viewIndex));
+                transition(State.WAIT_RENDER);
                 break;
 
-            case WAIT_RENDER_1:
-                if (timer > 40) { // 等 2秒
-                    takeScreenshot(client, 1);
-                    transition(State.SETUP_VIEW_2);
-                }
-                break;
-
-            case SETUP_VIEW_2:
-                setupCamera(client, 225.0f, 35.0f);
-                transition(State.WAIT_RENDER_2);
-                break;
-
-            case WAIT_RENDER_2:
-                // 等待第二张图渲染
+            case WAIT_RENDER:
                 if (timer > 40) {
-                    takeScreenshot(client, 2);
-                    transition(State.EXPORT);
+                    takeScreenshot(client, ScreenshotViews.all().get(viewIndex));
+                    viewIndex++;
+                    transition(viewIndex < ScreenshotViews.all().size() ? State.SETUP_VIEW : State.EXPORT);
                 }
                 break;
 
@@ -119,6 +110,7 @@ public class AutoScanController {
             ScanWorkspaceWriter.INSTANCE.markScanning(meta);
         }
         this.timer = 0;
+        this.viewIndex = 0;
         this.state = State.WAITING_SERVER_RENDER;
     }
 
@@ -127,11 +119,15 @@ public class AutoScanController {
         this.timer = 0;
     }
 
-    private void setupCamera(Minecraft client, float yawDeg, float pitchDeg) {
+    private void setupCamera(Minecraft client, ScreenshotViews.ViewSpec view) {
         CameraDirector.CameraResult res = CameraDirector.calculateShot(
-                StructurePlacer.ORIGIN,
+                StructurePlacer.ORIGIN.offset(
+                        currentMeta.commandAnchorOffsetX + currentMeta.originOffsetX,
+                        currentMeta.commandAnchorOffsetY + currentMeta.originOffsetY,
+                        currentMeta.commandAnchorOffsetZ + currentMeta.originOffsetZ
+                ),
                 currentMeta.width, currentMeta.height, currentMeta.depth,
-                yawDeg, pitchDeg
+                view.yawDeg(), view.pitchDeg()
         );
 
         // 记录目标位置，交给 tick() 去每帧锁定
@@ -149,15 +145,15 @@ public class AutoScanController {
         client.levelRenderer.allChanged();
     }
 
-    private void takeScreenshot(Minecraft client, int angleIndex) {
+    private void takeScreenshot(Minecraft client, ScreenshotViews.ViewSpec view) {
         File outputDir;
         String fileName;
         if (workspaceMode) {
             outputDir = ScanWorkspaceWriter.INSTANCE.structureDir(currentMeta);
-            fileName = angleIndex == 1 ? "angle_01.png" : "angle_02.png";
+            fileName = view.fileName();
         } else {
             outputDir = new File(client.gameDirectory.getAbsoluteFile(), "scans/" + sanitize(currentMeta.structureId));
-            fileName = sanitize(currentMeta.structureId) + "_angle_" + angleIndex + ".png";
+            fileName = sanitize(currentMeta.structureId) + "_" + view.id() + ".png";
         }
         if (!outputDir.exists()) outputDir.mkdirs();
 
@@ -197,15 +193,18 @@ public class AutoScanController {
 
     private void exportCurrentScan(Minecraft client) {
         if (workspaceMode) {
-            File imgFile = ScanWorkspaceWriter.INSTANCE.screenshotFile(currentMeta, 1);
-            File imgFile2 = ScanWorkspaceWriter.INSTANCE.screenshotFile(currentMeta, 2);
-            if (imgFile.exists() && imgFile2.exists()) {
+            var missing = ScreenshotViews.all().stream()
+                    .map(view -> ScanWorkspaceWriter.INSTANCE.screenshotFile(currentMeta, view))
+                    .filter(file -> !file.exists())
+                    .map(File::getAbsolutePath)
+                    .toList();
+            if (missing.isEmpty()) {
                 ScanWorkspaceWriter.INSTANCE.writeData(currentMeta);
                 ScanWorkspaceWriter.INSTANCE.writeScanConfig(currentMeta);
                 ScanWorkspaceWriter.INSTANCE.markScreenshot(currentMeta);
                 transition(State.FINISH);
             } else if (timer > 100) {
-                String message = "Screenshot not found: " + imgFile.getAbsolutePath() + " / " + imgFile2.getAbsolutePath();
+                String message = "Screenshot not found: " + String.join(" / ", missing);
                 handleScanFailure(client, message);
                 transition(State.FINISH);
             }
@@ -220,7 +219,7 @@ public class AutoScanController {
         }
 
         File screenshotsSubDir = new File(scanDir, "screenshots");
-        File imgFile = new File(screenshotsSubDir, safeId + "_angle_1.png");
+        File imgFile = new File(screenshotsSubDir, safeId + "_front.png");
 
         if (imgFile.exists()) {
             performAIAnalysis(client, jsonFile, imgFile);

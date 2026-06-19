@@ -42,6 +42,38 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} }
   },
   {
+    name: "terrasense_assembly_scan_start",
+    description: "Start TerraSense Forge client and scan one command-generated jigsaw assembly sample.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectRoot: { type: "string", description: "TerraSense repository root. Defaults to parent of mcp-server." },
+        worldPath: { type: "string", description: "Singleplayer save directory. Defaults to run/saves/新的世界." },
+        workspacePath: { type: "string", description: "Workspace output directory. Defaults to run/terrasense_workspace/assembly/latest." },
+        startPool: { type: "string", description: "Jigsaw start pool id, e.g. minecraft:village/plains/town_centers." },
+        target: { type: "string", description: "Jigsaw target id. Defaults to minecraft:town_centers." },
+        maxDepth: { type: "number", description: "Jigsaw max depth. Defaults to 7." },
+        gradleArgs: { type: "array", items: { type: "string" }, description: "Extra Gradle args after runClient." }
+      },
+      required: ["startPool"]
+    }
+  },
+  {
+    name: "terrasense_structure_assembly_scan_start",
+    description: "Start TerraSense Forge client and scan one command-generated structure assembly sample using Minecraft place structure.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectRoot: { type: "string", description: "TerraSense repository root. Defaults to parent of mcp-server." },
+        worldPath: { type: "string", description: "Singleplayer save directory. Defaults to run/saves/新的世界." },
+        workspacePath: { type: "string", description: "Workspace output directory. Defaults to run/terrasense_workspace/structure_assembly/latest." },
+        structureId: { type: "string", description: "Worldgen structure id, e.g. minecraft:village_plains or trek:village/plains." },
+        gradleArgs: { type: "array", items: { type: "string" }, description: "Extra Gradle args after runClient." }
+      },
+      required: ["structureId"]
+    }
+  },
+  {
     name: "terrasense_studio_v2_start",
     description: "Start TerraSense Studio v2 for a ScanWorkspace.",
     inputSchema: {
@@ -163,6 +195,10 @@ async function callTool(name, args) {
       return status(args);
     case "terrasense_autotest_v1_stop":
       return stop();
+    case "terrasense_assembly_scan_start":
+      return startAssemblyScan(args);
+    case "terrasense_structure_assembly_scan_start":
+      return startStructureAssemblyScan(args);
     case "terrasense_studio_v2_start":
       return startStudio(args);
     case "terrasense_studio_v2_status":
@@ -230,6 +266,140 @@ function start(args) {
     worldPath,
     workspacePath,
     logPath,
+    command: `${gradle} ${[...gradleScript, ...gradleArgs].join(" ")}`
+  });
+}
+
+function startAssemblyScan(args) {
+  if (currentProcess && currentProcess.exitCode === null) {
+    throw new Error(`Autotest already running with pid ${currentProcess.pid}`);
+  }
+
+  const projectRoot = resolveProjectRoot(args.projectRoot);
+  const runDir = path.join(projectRoot, "run");
+  const worldPath = path.resolve(projectRoot, args.worldPath || process.env.TERRASENSE_TEST_WORLD || path.join(runDir, "saves", "新的世界"));
+  const workspacePath = path.resolve(projectRoot, args.workspacePath || process.env.TERRASENSE_WORKSPACE_DIR || path.join(runDir, "terrasense_workspace", "assembly", "latest"));
+  const logPath = path.join(workspacePath, "runClient.log");
+  const startPool = cleanRequiredString(args.startPool, "startPool");
+  const target = cleanOptionalString(args.target) || "minecraft:town_centers";
+  const maxDepth = String(Number.isFinite(Number(args.maxDepth)) ? Number(args.maxDepth) : 7);
+
+  if (!fs.existsSync(worldPath) || !fs.statSync(worldPath).isDirectory()) {
+    throw new Error(`Test world not found: ${worldPath}`);
+  }
+
+  rmrf(workspacePath);
+  fs.mkdirSync(workspacePath, { recursive: true });
+
+  const gradle = process.platform === "win32" ? "gradlew.bat" : "bash";
+  const gradleScript = process.platform === "win32" ? [] : ["./gradlew"];
+  const gradleArgs = ["runClient", `--args=--quickPlaySingleplayer ${path.basename(worldPath)}`, ...(args.gradleArgs || [])];
+  const logStream = fs.createWriteStream(logPath, { flags: "a" });
+  const child = spawn(gradle, [...gradleScript, ...gradleArgs], {
+    cwd: projectRoot,
+    shell: process.platform === "win32",
+    env: {
+      ...process.env,
+      TERRASENSE_WORKSPACE_DIR: workspacePath,
+      TERRASENSE_TEST_WORLD: worldPath,
+      TERRASENSE_ASSEMBLY_START_POOL: startPool,
+      TERRASENSE_ASSEMBLY_TARGET: target,
+      TERRASENSE_ASSEMBLY_MAX_DEPTH: maxDepth
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+
+  child.stdout.pipe(logStream);
+  child.stderr.pipe(logStream);
+  child.on("exit", (code, signal) => {
+    logStream.write(`\n[terrasense-mcp] assembly runClient exited code=${code} signal=${signal || ""}\n`);
+    logStream.end();
+  });
+
+  currentProcess = child;
+  currentRun = {
+    projectRoot,
+    worldPath,
+    workspacePath,
+    logPath,
+    startPool,
+    target,
+    maxDepth: Number(maxDepth),
+    startedAt: new Date().toISOString()
+  };
+
+  return jsonResult({
+    pid: child.pid,
+    projectRoot,
+    worldPath,
+    workspacePath,
+    logPath,
+    startPool,
+    target,
+    maxDepth: Number(maxDepth),
+    command: `${gradle} ${[...gradleScript, ...gradleArgs].join(" ")}`
+  });
+}
+
+function startStructureAssemblyScan(args) {
+  if (currentProcess && currentProcess.exitCode === null) {
+    throw new Error(`Autotest already running with pid ${currentProcess.pid}`);
+  }
+
+  const projectRoot = resolveProjectRoot(args.projectRoot);
+  const runDir = path.join(projectRoot, "run");
+  const worldPath = path.resolve(projectRoot, args.worldPath || process.env.TERRASENSE_TEST_WORLD || path.join(runDir, "saves", "新的世界"));
+  const workspacePath = path.resolve(projectRoot, args.workspacePath || process.env.TERRASENSE_WORKSPACE_DIR || path.join(runDir, "terrasense_workspace", "structure_assembly", "latest"));
+  const logPath = path.join(workspacePath, "runClient.log");
+  const structureId = cleanRequiredString(args.structureId, "structureId");
+
+  if (!fs.existsSync(worldPath) || !fs.statSync(worldPath).isDirectory()) {
+    throw new Error(`Test world not found: ${worldPath}`);
+  }
+
+  rmrf(workspacePath);
+  fs.mkdirSync(workspacePath, { recursive: true });
+
+  const gradle = process.platform === "win32" ? "gradlew.bat" : "bash";
+  const gradleScript = process.platform === "win32" ? [] : ["./gradlew"];
+  const gradleArgs = ["runClient", `--args=--quickPlaySingleplayer ${path.basename(worldPath)}`, ...(args.gradleArgs || [])];
+  const logStream = fs.createWriteStream(logPath, { flags: "a" });
+  const child = spawn(gradle, [...gradleScript, ...gradleArgs], {
+    cwd: projectRoot,
+    shell: process.platform === "win32",
+    env: {
+      ...process.env,
+      TERRASENSE_WORKSPACE_DIR: workspacePath,
+      TERRASENSE_TEST_WORLD: worldPath,
+      TERRASENSE_STRUCTURE_ASSEMBLY_ID: structureId
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+
+  child.stdout.pipe(logStream);
+  child.stderr.pipe(logStream);
+  child.on("exit", (code, signal) => {
+    logStream.write(`\n[terrasense-mcp] structure assembly runClient exited code=${code} signal=${signal || ""}\n`);
+    logStream.end();
+  });
+
+  currentProcess = child;
+  currentRun = {
+    projectRoot,
+    worldPath,
+    workspacePath,
+    logPath,
+    structureId,
+    startedAt: new Date().toISOString()
+  };
+
+  return jsonResult({
+    pid: child.pid,
+    projectRoot,
+    worldPath,
+    workspacePath,
+    logPath,
+    structureId,
     command: `${gradle} ${[...gradleScript, ...gradleArgs].join(" ")}`
   });
 }
@@ -449,6 +619,16 @@ function defaultWorkspacePath(projectRoot = resolveProjectRoot()) {
 
 function rmrf(target) {
   fs.rmSync(target, { recursive: true, force: true });
+}
+
+function cleanRequiredString(value, label) {
+  const text = cleanOptionalString(value);
+  if (!text) throw new Error(`${label} is required`);
+  return text;
+}
+
+function cleanOptionalString(value) {
+  return typeof value === "string" ? value.trim() : "";
 }
 
 function readJsonIfExists(file) {

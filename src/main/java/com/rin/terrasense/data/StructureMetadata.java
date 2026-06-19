@@ -13,25 +13,103 @@ public class StructureMetadata {
     public final int width;
     public final int height;
     public final int depth;
+    public final int originOffsetX;
+    public final int originOffsetY;
+    public final int originOffsetZ;
+    public final int commandAnchorOffsetX;
+    public final int commandAnchorOffsetY;
+    public final int commandAnchorOffsetZ;
     public final Map<String, Integer> palette;
     public final List<JigsawInfo> jigsaws;
     public final String error;
+    public final String placementCommand;
 
     public StructureMetadata(String structureId, String sampleType, int width, int height, int depth,
                              Map<String, Integer> palette, List<JigsawInfo> jigsaws, String error) {
+        this(structureId, sampleType, width, height, depth, 0, 0, 0, 0, 0, 0, palette, jigsaws, error, "");
+    }
+
+    public StructureMetadata(String structureId, String sampleType, int width, int height, int depth,
+                             int originOffsetX, int originOffsetY, int originOffsetZ,
+                             Map<String, Integer> palette, List<JigsawInfo> jigsaws, String error,
+                             String placementCommand) {
+        this(structureId, sampleType, width, height, depth,
+                originOffsetX, originOffsetY, originOffsetZ,
+                0, 0, 0,
+                palette, jigsaws, error, placementCommand);
+    }
+
+    public StructureMetadata(String structureId, String sampleType, int width, int height, int depth,
+                             int originOffsetX, int originOffsetY, int originOffsetZ,
+                             int commandAnchorOffsetX, int commandAnchorOffsetY, int commandAnchorOffsetZ,
+                             Map<String, Integer> palette, List<JigsawInfo> jigsaws, String error,
+                             String placementCommand) {
         this.structureId = structureId;
         this.sampleType = sampleType == null || sampleType.isBlank() ? "manual" : sampleType;
         this.width = width;
         this.height = height;
         this.depth = depth;
+        this.originOffsetX = originOffsetX;
+        this.originOffsetY = originOffsetY;
+        this.originOffsetZ = originOffsetZ;
+        this.commandAnchorOffsetX = commandAnchorOffsetX;
+        this.commandAnchorOffsetY = commandAnchorOffsetY;
+        this.commandAnchorOffsetZ = commandAnchorOffsetZ;
         this.palette = palette;
         this.jigsaws = jigsaws;
         this.error = error == null ? "" : error;
+        this.placementCommand = placementCommand == null ? "" : placementCommand;
     }
 
     public static StructureMetadata success(String structureId, String sampleType, int width, int height, int depth,
                                             Map<String, Integer> palette, List<JigsawInfo> jigsaws) {
         return new StructureMetadata(structureId, sampleType, width, height, depth, palette, jigsaws, "");
+    }
+
+    public static StructureMetadata success(String structureId, String sampleType, int width, int height, int depth,
+                                            int originOffsetX, int originOffsetY, int originOffsetZ,
+                                            Map<String, Integer> palette, List<JigsawInfo> jigsaws,
+                                            String placementCommand) {
+        return success(
+                structureId,
+                sampleType,
+                width,
+                height,
+                depth,
+                originOffsetX,
+                originOffsetY,
+                originOffsetZ,
+                0,
+                0,
+                0,
+                palette,
+                jigsaws,
+                placementCommand
+        );
+    }
+
+    public static StructureMetadata success(String structureId, String sampleType, int width, int height, int depth,
+                                            int originOffsetX, int originOffsetY, int originOffsetZ,
+                                            int commandAnchorOffsetX, int commandAnchorOffsetY, int commandAnchorOffsetZ,
+                                            Map<String, Integer> palette, List<JigsawInfo> jigsaws,
+                                            String placementCommand) {
+        return new StructureMetadata(
+                structureId,
+                sampleType,
+                width,
+                height,
+                depth,
+                originOffsetX,
+                originOffsetY,
+                originOffsetZ,
+                commandAnchorOffsetX,
+                commandAnchorOffsetY,
+                commandAnchorOffsetZ,
+                palette,
+                jigsaws,
+                "",
+                placementCommand
+        );
     }
 
     public static StructureMetadata failed(String structureId, String sampleType, String error) {
@@ -48,6 +126,12 @@ public class StructureMetadata {
         buf.writeInt(width);
         buf.writeInt(height);
         buf.writeInt(depth);
+        buf.writeInt(originOffsetX);
+        buf.writeInt(originOffsetY);
+        buf.writeInt(originOffsetZ);
+        buf.writeInt(commandAnchorOffsetX);
+        buf.writeInt(commandAnchorOffsetY);
+        buf.writeInt(commandAnchorOffsetZ);
 
         buf.writeInt(palette.size());
         palette.forEach((k, v) -> {
@@ -60,6 +144,7 @@ public class StructureMetadata {
             info.write(buf);
         }
         buf.writeUtf(error);
+        buf.writeUtf(placementCommand);
     }
 
     public static StructureMetadata readFromBuf(FriendlyByteBuf buf) {
@@ -68,6 +153,12 @@ public class StructureMetadata {
         int w = buf.readInt();
         int h = buf.readInt();
         int d = buf.readInt();
+        int originOffsetX = buf.readInt();
+        int originOffsetY = buf.readInt();
+        int originOffsetZ = buf.readInt();
+        int commandAnchorOffsetX = buf.readInt();
+        int commandAnchorOffsetY = buf.readInt();
+        int commandAnchorOffsetZ = buf.readInt();
 
         int pSize = buf.readInt();
         Map<String, Integer> p = new HashMap<>();
@@ -81,8 +172,12 @@ public class StructureMetadata {
             j.add(JigsawInfo.read(buf));
         }
         String error = buf.readUtf();
+        String placementCommand = buf.readUtf();
 
-        return new StructureMetadata(id, sampleType, w, h, d, p, j, error);
+        return new StructureMetadata(id, sampleType, w, h, d,
+                originOffsetX, originOffsetY, originOffsetZ,
+                commandAnchorOffsetX, commandAnchorOffsetY, commandAnchorOffsetZ,
+                p, j, error, placementCommand);
     }
 
     public static class JigsawInfo {

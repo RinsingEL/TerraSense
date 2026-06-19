@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -25,8 +26,11 @@ const DEFAULT_TERMS = [
   term("placement", "street_edge", "街道边缘", ["路边", "entrance"], "适合沿道路或广场边缘布置。"),
   term("usage", "single_structure", "单体结构", ["single"], "可独立作为完整结构使用。"),
   term("usage", "pool_template", "拼图模板", ["template", "jigsaw"], "主要作为 jigsaw pool 的拼图片段。"),
+  term("usage", "jigsaw_assembly", "拼图系统成品", ["assembly", "整村", "整套"], "由 MC place jigsaw 命令展开后的拼图组合样本。"),
+  term("usage", "structure_assembly", "完整结构成品", ["place structure", "configured structure", "整村"], "由 MC place structure 命令生成的完整结构入口样本。"),
   term("template_role", "start", "起始模板", ["start"], "适合作为一组模板的入口或生成起点。"),
   term("template_role", "connector", "连接模板", ["connector", "路口"], "主要承担连接或转向作用。"),
+  term("template_role", "system_root", "系统根样本", ["system", "root", "整村入口"], "代表一套 jigsaw 系统的整体生成结果。"),
   term("quality", "approved_baseline", "可作为基准", ["好样本", "baseline"], "质量足以进入后续绑定流程。"),
   term("quality", "needs_manual_review", "需要复核", ["存疑", "needs review"], "需要人工再次确认用途或质量。")
 ];
@@ -441,20 +445,78 @@ function readAiInputContext(workspaceRoot, entry) {
   const data = readJsonIfExists(workspaceRoot, entry.paths?.data) || {};
   const scanConfig = readJsonIfExists(workspaceRoot, entry.paths?.scan_config) || {};
   const screenshots = (entry.paths?.screenshots || []).filter((shotPath) => fs.existsSync(resolveInside(workspaceRoot, shotPath)));
+  const sourceSemantics = buildSourceSemantics(entry, data, scanConfig);
   return {
     workspaceRoot,
     entry,
     safeId: entry.safe_structure_id,
     structureId: entry.structure_id,
     sampleType: entry.sample_type || scanConfig.sample_type || "single",
+    sourceSemantics,
     data,
     scanConfig,
     screenshots
   };
 }
 
+function buildSourceSemantics(entry, data, scanConfig) {
+  const structureId = cleanString(entry.structure_id || data?.structure_id);
+  const parsedId = parseResourceId(structureId);
+  const source = data?.source || {};
+  const namespace = cleanString(source.namespace) || parsedId.namespace;
+  const sourcePath = cleanString(source.path) || parsedId.path;
+  const placementCommand = cleanString(entry.placement_command || data?.placement_command || scanConfig?.placement?.command);
+  const assembly = data?.assembly || {};
+  const startPool = cleanString(assembly.start_pool);
+  const structure = cleanString(assembly.structure || data?.structure_id || entry.structure_id);
+  const commandTokens = placementCommand ? splitSemanticTokens(placementCommand) : [];
+  const pathSegments = splitPathSegments(sourcePath);
+  const tokens = uniqueStrings([
+    namespace,
+    ...pathSegments.flatMap(splitSemanticTokens),
+    ...splitSemanticTokens(structureId),
+    ...commandTokens
+  ]);
+
+  return {
+    structure_id: structureId,
+    namespace,
+    path: sourcePath,
+    path_segments: pathSegments,
+    tokens,
+    sample_type: cleanString(entry.sample_type || data?.sample_type || scanConfig?.sample_type),
+    placement_command: placementCommand || null,
+    start_pool: startPool || null,
+    structure: structure || null,
+    confidence: "low",
+    usage_note: "Source path and command names are semantic hints only; visual evidence, hard facts, and manual review take precedence.",
+    search_text: uniqueStrings([structureId, namespace, sourcePath, placementCommand, startPool, structure, ...tokens]).join(" ")
+  };
+}
+
+function parseResourceId(value) {
+  const text = cleanString(value);
+  const separator = text.indexOf(":");
+  if (separator < 0) return { namespace: "", path: text };
+  return {
+    namespace: text.slice(0, separator),
+    path: text.slice(separator + 1)
+  };
+}
+
+function splitPathSegments(value) {
+  return cleanString(value).split(/[\\/]+/).map(cleanString).filter(Boolean);
+}
+
+function splitSemanticTokens(value) {
+  return cleanString(value)
+    .split(/[^A-Za-z0-9\u4e00-\u9fff]+/)
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 function buildMockRawSuggestion(context) {
-  const pathHint = String(context.structureId || "").toLowerCase();
+  const pathHint = String(context.sourceSemantics?.search_text || context.structureId || "").toLowerCase();
   const palette = context.data?.palette || {};
   const jigsaws = Array.isArray(context.data?.jigsaw_points) ? context.data.jigsaw_points : [];
   const connectors = Array.isArray(context.data?.connectors) ? context.data.connectors : [];
@@ -467,10 +529,19 @@ function buildMockRawSuggestion(context) {
   const evidenceItems = [
     evidence("hard_fact", `sample_type=${context.sampleType}`),
     evidence("hard_fact", `size=${formatSize(context.data?.size)}`),
+    evidence("source_semantics", `path=${context.sourceSemantics?.path || context.structureId}`),
     evidence("jigsaw", `${jigsaws.length} jigsaw points, ${connectors.length} horizontal connectors`)
   ];
 
-  if (context.sampleType === "template") {
+  if (context.sampleType === "jigsaw_assembly" || context.sampleType === "structure_assembly") {
+    const isStructureAssembly = context.sampleType === "structure_assembly";
+    suggestions.function.push(rawTerm(pathHint.includes("village") ? "交通" : "地标", 0.72, "整套命令样本通常包含道路、中心与多类建筑。"));
+    suggestions.usage.push(rawTerm(isStructureAssembly ? "完整结构成品" : "拼图系统成品", 0.92, `sample_type=${context.sampleType}，代表命令展开后的整体组合样本。`));
+    suggestions.template_role.push(rawTerm("系统根样本", 0.86, "该样本用于描述整套 jigsaw 系统，而不是单个模板碎片。"));
+    suggestions.placement.push(rawTerm("贴地放置", 0.7, "整套 assembly 需要按 MC 命令锚点和地表条件整体落地。"));
+    suggestions.quality.push(rawTerm("需要复核", 0.72, "整套系统需要人工确认是否适合后续作为整体落地资产。"));
+    evidenceItems.push(evidence("assembly", `placement_command=${context.data?.placement_command || context.data?.assembly?.placement_command || "unknown"}`));
+  } else if (context.sampleType === "template") {
     suggestions.function.push(rawTerm("交通", 0.76, "模板样本且通常承担道路或连接片段用途。"));
     suggestions.usage.push(rawTerm("拼图模板", 0.9, "sample_type=template。"));
     suggestions.template_role.push(rawTerm(hasHorizontalConnector ? "连接模板" : "拼图过渡片段", hasHorizontalConnector ? 0.82 : 0.58, "由 connector / jigsaw 信息推断模板角色。"));
@@ -508,7 +579,7 @@ function buildMockRawSuggestion(context) {
 }
 
 async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
-  const apiKey = process.env.MOONSHOT_API_KEY;
+  const apiKey = resolveMoonshotApiKey();
   if (!apiKey) throw httpError(400, "MOONSHOT_API_KEY is required for kimi_vision mode");
   const { default: OpenAI } = await import("openai");
   const client = new OpenAI({
@@ -516,7 +587,7 @@ async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
     baseURL: process.env.MOONSHOT_BASE_URL || "https://api.moonshot.cn/v1"
   });
   const model = options.model || process.env.AI_MODEL || DEFAULT_KIMI_MODEL;
-  const imageParts = await Promise.all(context.screenshots.slice(0, 2).map(async (shotPath) => {
+  const imageParts = await Promise.all(context.screenshots.slice(0, 4).map(async (shotPath) => {
     const absolutePath = resolveInside(context.workspaceRoot, shotPath);
     return {
       type: "image_url",
@@ -530,6 +601,7 @@ async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
   const prompt = {
     structure_id: context.structureId,
     sample_type: context.sampleType,
+    source_semantics: context.sourceSemantics,
     data: context.data,
     scan_config: context.scanConfig,
     vocabulary: vocabulary.terms.map((item) => ({
@@ -558,6 +630,8 @@ async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
               '{"suggestions":{"function":[{"label":"","confidence":0.0,"reason":""}],"style":[],"placement":[],"usage":[],"template_role":[],"quality":[]},"evidence":[{"type":"vision","text":""}],"warnings":[]}',
               "只能使用这些 vocab_type：function/style/placement/usage/template_role/quality。",
               "可使用现有词表 label/alias；没有合适词时给出新的短 label。",
+              "structure_id/source_semantics 是低置信语义提示，可辅助判断，但不得覆盖截图、硬事实和人工审核。",
+              "不要推断看不见的内饰；室内功能和质量由人工审核确认。",
               JSON.stringify(prompt)
             ].join("\n")
           },
@@ -574,6 +648,31 @@ async function requestKimiVisionSuggestion(context, vocabulary, options = {}) {
     evidence: normalizeEvidence(parsed.evidence, rawText),
     warnings: uniqueStrings(parsed.warnings || [])
   };
+}
+
+function resolveMoonshotApiKey() {
+  const direct = cleanString(process.env.MOONSHOT_API_KEY);
+  if (direct) return direct;
+  if (process.env.TERRASENSE_DISABLE_WINDOWS_ENV_LOOKUP === "1") return "";
+  if (process.platform !== "win32") return "";
+  return readWindowsEnvironmentVariable("MOONSHOT_API_KEY", "User")
+      || readWindowsEnvironmentVariable("MOONSHOT_API_KEY", "Machine");
+}
+
+function readWindowsEnvironmentVariable(name, target) {
+  try {
+    return cleanString(execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-Command", `[Environment]::GetEnvironmentVariable('${name}', '${target}')`],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 2000
+      }
+    ));
+  } catch {
+    return "";
+  }
 }
 
 function materializeAiSuggestion(workspaceRoot, context, vocabulary, rawSuggestion, mode) {
@@ -606,6 +705,7 @@ function materializeAiSuggestion(workspaceRoot, context, vocabulary, rawSuggesti
       structure_id: context.structureId,
       safe_structure_id: context.safeId,
       sample_type: context.sampleType,
+      source_semantics: context.sourceSemantics,
       data: context.entry.paths?.data || null,
       scan_config: context.entry.paths?.scan_config || null,
       screenshots: context.screenshots,

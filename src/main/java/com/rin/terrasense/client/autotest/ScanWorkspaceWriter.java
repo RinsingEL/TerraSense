@@ -6,6 +6,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.rin.terrasense.data.StructureMetadata;
 import com.rin.terrasense.server.StructurePlacer;
+import com.rin.terrasense.utils.ScreenshotViews;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
@@ -44,7 +45,7 @@ public class ScanWorkspaceWriter {
         structuresDir.mkdirs();
 
         for (AutotestSample sample : samples) {
-            Entry entry = new Entry(sample.sampleType(), sample.structureId(), sample.safeStructureId());
+            Entry entry = new Entry(sample.sampleType(), sample.structureId(), sample.safeStructureId(), sample.placementCommand());
             entries.put(sample.structureId().toString(), entry);
         }
         writeManifest();
@@ -64,8 +65,11 @@ public class ScanWorkspaceWriter {
     }
 
     public File screenshotFile(StructureMetadata meta, int angleIndex) {
-        String fileName = angleIndex == 1 ? "angle_01.png" : "angle_02.png";
-        return new File(screenshotsDir(meta), fileName);
+        return screenshotFile(meta, ScreenshotViews.byIndex(angleIndex));
+    }
+
+    public File screenshotFile(StructureMetadata meta, ScreenshotViews.ViewSpec view) {
+        return new File(screenshotsDir(meta), view.fileName());
     }
 
     public void markScanning(StructureMetadata meta) {
@@ -82,28 +86,49 @@ public class ScanWorkspaceWriter {
 
         JsonObject camera = new JsonObject();
         JsonArray angles = new JsonArray();
-        JsonObject a1 = new JsonObject();
-        a1.addProperty("file", "screenshots/angle_01.png");
-        a1.addProperty("yaw", 45.0);
-        a1.addProperty("pitch", 35.0);
-        angles.add(a1);
-        JsonObject a2 = new JsonObject();
-        a2.addProperty("file", "screenshots/angle_02.png");
-        a2.addProperty("yaw", 225.0);
-        a2.addProperty("pitch", 35.0);
-        angles.add(a2);
+        for (ScreenshotViews.ViewSpec view : ScreenshotViews.all()) {
+            JsonObject item = new JsonObject();
+            item.addProperty("id", view.id());
+            item.addProperty("label", view.label());
+            item.addProperty("file", ScreenshotViews.relativePath(view));
+            item.addProperty("yaw", view.yawDeg());
+            item.addProperty("pitch", view.pitchDeg());
+            angles.add(item);
+        }
         camera.add("angles", angles);
         root.add("camera", camera);
 
         JsonObject placement = new JsonObject();
         placement.add("origin", posObject(StructurePlacer.ORIGIN.getX(), StructurePlacer.ORIGIN.getY(), StructurePlacer.ORIGIN.getZ()));
+        placement.add("command_anchor", posObject(
+                StructurePlacer.ORIGIN.getX() + meta.commandAnchorOffsetX,
+                StructurePlacer.ORIGIN.getY() + meta.commandAnchorOffsetY,
+                StructurePlacer.ORIGIN.getZ() + meta.commandAnchorOffsetZ
+        ));
+        placement.add("content_origin", posObject(
+                contentOriginX(meta),
+                contentOriginY(meta),
+                contentOriginZ(meta)
+        ));
+        placement.add("origin_offset", posObject(meta.originOffsetX, meta.originOffsetY, meta.originOffsetZ));
+        placement.add("command_anchor_offset", posObject(
+                meta.commandAnchorOffsetX,
+                meta.commandAnchorOffsetY,
+                meta.commandAnchorOffsetZ
+        ));
         placement.addProperty("clear_margin", 5);
-        placement.addProperty("floor_block", "minecraft:white_concrete");
+        placement.addProperty("floor_block", "structure_assembly".equals(meta.sampleType)
+                ? "existing_world_surface"
+                : "minecraft:white_concrete");
+        if (meta.placementCommand != null && !meta.placementCommand.isBlank()) {
+            placement.addProperty("command", meta.placementCommand);
+        }
         root.add("placement", placement);
 
         JsonArray files = new JsonArray();
-        files.add("screenshots/angle_01.png");
-        files.add("screenshots/angle_02.png");
+        for (ScreenshotViews.ViewSpec view : ScreenshotViews.all()) {
+            files.add(ScreenshotViews.relativePath(view));
+        }
         root.add("screenshot_files", files);
 
         JsonObject scanOptions = new JsonObject();
@@ -119,6 +144,13 @@ public class ScanWorkspaceWriter {
         File file = new File(structureDir(meta), "data.json");
         JsonObject root = new JsonObject();
         root.addProperty("structure_id", meta.structureId);
+        root.addProperty("sample_type", meta.sampleType);
+        if (isCommandAssembly(meta.sampleType)) {
+            root.addProperty("profile_type", "jigsaw_system");
+            root.addProperty("independent_semantic_unit", true);
+            root.addProperty("placement_kind", placementKind(meta.sampleType));
+            root.addProperty("placement_command", meta.placementCommand);
+        }
 
         JsonObject size = new JsonObject();
         size.addProperty("width", meta.width);
@@ -168,10 +200,39 @@ public class ScanWorkspaceWriter {
         root.add("connectors", connectors);
 
         JsonObject footprint = new JsonObject();
-        footprint.add("origin_offset", posObject(0, 0, 0));
+        footprint.add("origin_offset", posObject(meta.originOffsetX, meta.originOffsetY, meta.originOffsetZ));
         footprint.addProperty("width", meta.width);
         footprint.addProperty("depth", meta.depth);
         root.add("footprint", footprint);
+
+        if (isCommandAssembly(meta.sampleType)) {
+            JsonObject assembly = new JsonObject();
+            if ("jigsaw_assembly".equals(meta.sampleType)) {
+                assembly.addProperty("start_pool", meta.structureId);
+            } else {
+                assembly.addProperty("structure", meta.structureId);
+            }
+            assembly.addProperty("placement_command", meta.placementCommand);
+            assembly.addProperty("command_anchor", "structure_assembly".equals(meta.sampleType)
+                    ? "surface_anchor"
+                    : "stage_origin");
+            assembly.add("command_anchor_world_pos", posObject(
+                    StructurePlacer.ORIGIN.getX() + meta.commandAnchorOffsetX,
+                    StructurePlacer.ORIGIN.getY() + meta.commandAnchorOffsetY,
+                    StructurePlacer.ORIGIN.getZ() + meta.commandAnchorOffsetZ
+            ));
+            assembly.add("command_anchor_offset", posObject(
+                    meta.commandAnchorOffsetX,
+                    meta.commandAnchorOffsetY,
+                    meta.commandAnchorOffsetZ
+            ));
+            assembly.add("content_origin_world_pos", posObject(
+                    contentOriginX(meta),
+                    contentOriginY(meta),
+                    contentOriginZ(meta)
+            ));
+            root.add("assembly", assembly);
+        }
 
         writeJson(file, root);
         Entry entry = entryFor(meta);
@@ -205,7 +266,13 @@ public class ScanWorkspaceWriter {
         Entry entry = entries.get(meta.structureId);
         if (entry == null) {
             ResourceLocation id = ResourceLocation.parse(meta.structureId);
-            entry = new Entry(meta.sampleType, id, meta.structureId.replace(":", "__").replace("/", "_"));
+            String safeId = meta.structureId.replace(":", "__").replace("/", "_");
+            if ("jigsaw_assembly".equals(meta.sampleType)) {
+                safeId = "jigsaw_assembly__" + safeId;
+            } else if ("structure_assembly".equals(meta.sampleType)) {
+                safeId = "structure_assembly__" + safeId;
+            }
+            entry = new Entry(meta.sampleType, id, safeId, meta.placementCommand);
             entries.put(meta.structureId, entry);
         }
         return entry;
@@ -240,6 +307,9 @@ public class ScanWorkspaceWriter {
             JsonObject sample = new JsonObject();
             sample.addProperty("sample_type", entry.sampleType);
             sample.addProperty("structure_id", entry.structureId.toString());
+            if (entry.placementCommand != null && !entry.placementCommand.isBlank()) {
+                sample.addProperty("placement_command", entry.placementCommand);
+            }
             sampleSet.add(sample);
         }
         root.add("sample_set", sampleSet);
@@ -251,14 +321,18 @@ public class ScanWorkspaceWriter {
             item.addProperty("safe_structure_id", entry.safeStructureId);
             item.addProperty("sample_type", entry.sampleType);
             item.addProperty("state", entry.state);
+            if (entry.placementCommand != null && !entry.placementCommand.isBlank()) {
+                item.addProperty("placement_command", entry.placementCommand);
+            }
 
             JsonObject paths = new JsonObject();
             String base = "structures/" + entry.safeStructureId + "/";
             paths.addProperty("data", base + "data.json");
             paths.addProperty("scan_config", base + "scan_config.json");
             JsonArray screenshots = new JsonArray();
-            screenshots.add(base + "screenshots/angle_01.png");
-            screenshots.add(base + "screenshots/angle_02.png");
+            for (ScreenshotViews.ViewSpec view : ScreenshotViews.all()) {
+                screenshots.add(base + ScreenshotViews.relativePath(view));
+            }
             paths.add("screenshots", screenshots);
             paths.addProperty("ai_suggestion", base + "ai_suggestion.json");
             paths.addProperty("review", base + "review.json");
@@ -306,10 +380,33 @@ public class ScanWorkspaceWriter {
         return pos;
     }
 
+    private static int contentOriginX(StructureMetadata meta) {
+        return StructurePlacer.ORIGIN.getX() + meta.commandAnchorOffsetX + meta.originOffsetX;
+    }
+
+    private static int contentOriginY(StructureMetadata meta) {
+        return StructurePlacer.ORIGIN.getY() + meta.commandAnchorOffsetY + meta.originOffsetY;
+    }
+
+    private static int contentOriginZ(StructureMetadata meta) {
+        return StructurePlacer.ORIGIN.getZ() + meta.commandAnchorOffsetZ + meta.originOffsetZ;
+    }
+
     private static boolean isHorizontal(String front) {
         if (front == null || front.isBlank()) return false;
         Direction direction = Direction.byName(front);
         return direction != null && direction.getAxis().isHorizontal();
+    }
+
+    private static boolean isCommandAssembly(String sampleType) {
+        return "jigsaw_assembly".equals(sampleType) || "structure_assembly".equals(sampleType);
+    }
+
+    private static String placementKind(String sampleType) {
+        if ("structure_assembly".equals(sampleType)) {
+            return "minecraft_place_structure";
+        }
+        return "minecraft_place_jigsaw";
     }
 
     private static void writeJson(File file, JsonObject root) {
@@ -341,13 +438,15 @@ public class ScanWorkspaceWriter {
         final String sampleType;
         final ResourceLocation structureId;
         final String safeStructureId;
+        final String placementCommand;
         String state = "pending";
         String error = "";
 
-        Entry(String sampleType, ResourceLocation structureId, String safeStructureId) {
+        Entry(String sampleType, ResourceLocation structureId, String safeStructureId, String placementCommand) {
             this.sampleType = sampleType;
             this.structureId = structureId;
             this.safeStructureId = safeStructureId;
+            this.placementCommand = placementCommand == null ? "" : placementCommand;
         }
     }
 }

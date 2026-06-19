@@ -121,6 +121,12 @@ type AiJob = {
   completed_at: string | null;
 };
 
+type CameraAngle = {
+  id?: string;
+  label?: string;
+  file?: string;
+};
+
 type WorkspaceSummary = {
   workspace_root: string;
   manifest: {
@@ -448,7 +454,7 @@ function App() {
         <div className="screenshot-tabs">
           {detail?.screenshots.map((shot, index) => (
             <button key={shot.path} className={activeShot === index ? "active" : ""} onClick={() => setActiveShot(index)}>
-              <ImageIcon size={15} /> angle {String(index + 1).padStart(2, "0")}
+              <ImageIcon size={15} /> {labelForScreenshot(detail.scan_config, shot.path, index)}
             </button>
           ))}
         </div>
@@ -651,6 +657,16 @@ function labelForState(state: ReviewState) {
 
 function countObjectKeys(value: unknown) {
   return value && typeof value === "object" && !Array.isArray(value) ? Object.keys(value).length : 0;
+}
+
+function labelForScreenshot(scanConfig: Record<string, unknown> | null, shotPath: string, index: number) {
+  const angles = ((scanConfig?.camera as { angles?: CameraAngle[] } | undefined)?.angles || []);
+  const relativeShotPath = shotPath.split("/screenshots/")[1];
+  const match = angles.find((angle) => {
+    const file = angle.file || "";
+    return file === shotPath || file === `screenshots/${relativeShotPath}` || file.endsWith(`/${relativeShotPath}`);
+  });
+  return match?.label || match?.id || `angle ${String(index + 1).padStart(2, "0")}`;
 }
 
 createRoot(document.getElementById("root") as HTMLElement).render(

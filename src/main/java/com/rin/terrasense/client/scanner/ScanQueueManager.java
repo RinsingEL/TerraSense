@@ -27,7 +27,7 @@ public class ScanQueueManager {
         if (structures.isEmpty()) return;
 
         this.queue.clear();
-        structures.forEach(id -> this.queue.add(new QueuedScan(id, "manual")));
+        structures.forEach(id -> this.queue.add(new QueuedScan(id, "manual", "")));
         this.totalTasks = structures.size();
         this.processedCount = 0;
         this.isRunning = true;
@@ -45,7 +45,7 @@ public class ScanQueueManager {
         if (samples.isEmpty()) return;
 
         this.queue.clear();
-        samples.forEach(sample -> this.queue.add(new QueuedScan(sample.structureId(), sample.sampleType())));
+        samples.forEach(sample -> this.queue.add(new QueuedScan(sample.structureId(), sample.sampleType(), sample.placementCommand())));
         this.totalTasks = samples.size();
         this.processedCount = 0;
         this.isRunning = true;
@@ -74,7 +74,7 @@ public class ScanQueueManager {
 
         // 发送网络包请求服务端放置结构
         // 这会触发服务端的 StructurePlacer -> 返回 PacketSyncMeta -> 触发 AutoScanController
-        PacketHandler.INSTANCE.sendToServer(new PacketRequestScan(next.structureId.toString(), next.sampleType));
+        PacketHandler.INSTANCE.sendToServer(new PacketRequestScan(next.structureId.toString(), next.sampleType, next.placementCommand));
     }
 
     // --- API: 由 AutoScanController 调用 ---
@@ -107,5 +107,5 @@ public class ScanQueueManager {
         );
     }
 
-    private record QueuedScan(ResourceLocation structureId, String sampleType) {}
+    private record QueuedScan(ResourceLocation structureId, String sampleType, String placementCommand) {}
 }
